@@ -50,7 +50,7 @@ class DumlAndRtmpTest {
         val frame = DumlCodec.parsePacket(pkt)
         assertNotNull(frame)
         assertEquals(DumlCodec.CmdSet.TRANSCODER, frame!!.cmdSet)
-        assertEquals(0x35, frame.cmdId)
+        assertEquals(0x78, frame.cmdId)
     }
 
     @Test
