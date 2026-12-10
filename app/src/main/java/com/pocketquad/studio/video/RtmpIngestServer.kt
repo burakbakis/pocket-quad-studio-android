@@ -1,0 +1,724 @@
+package com.pocketquad.studio.video
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Minimal pure-Kotlin AMF0 encoder/decoder for RTMP handshake & publish.
+ */
+object Amf0 {
+    fun decodeValues(data: ByteArray): List<Any?> {
+        val out = mutableListOf<Any?>()
+        var idx = 0
+        while (idx < data.size) {
+            val pair = readValue(data, idx) ?: break
+            out.add(pair.first)
+            idx = pair.second
+        }
+        return out
+    }
+
+    private fun readValue(d: ByteArray, start: Int): Pair<Any?, Int>? {
+        if (start >= d.size) return null
+        val marker = d[start].toInt() and 0xFF
+        var idx = start + 1
+        return when (marker) {
+            0x00 -> {
+                if (idx + 8 > d.size) return null
+                var bits = 0L
+                for (i in 0 until 8) {
+                    bits = (bits shl 8) or (d[idx + i].toLong() and 0xFF)
+                }
+                java.lang.Double.longBitsToDouble(bits) to (idx + 8)
+            }
+            0x01 -> {
+                if (idx >= d.size) return null
+                (d[idx].toInt() != 0) to (idx + 1)
+            }
+            0x02 -> {
+                if (idx + 2 > d.size) return null
+                val len = ((d[idx].toInt() and 0xFF) shl 8) or (d[idx + 1].toInt() and 0xFF)
+                idx += 2
+                if (idx + len > d.size) return null
+                String(d, idx, len, Charsets.UTF_8) to (idx + len)
+            }
+            0x03 -> {
+                val map = mutableMapOf<String, Any?>()
+                while (idx + 3 <= d.size) {
+                    val len = ((d[idx].toInt() and 0xFF) shl 8) or (d[idx + 1].toInt() and 0xFF)
+                    idx += 2
+                    if (len == 0 && idx < d.size && (d[idx].toInt() and 0xFF) == 0x09) {
+                        idx += 1
+                        break
+                    }
+                    if (idx + len > d.size) break
+                    val key = String(d, idx, len, Charsets.UTF_8)
+                    idx += len
+                    val valPair = readValue(d, idx) ?: break
+                    map[key] = valPair.first
+                    idx = valPair.second
+                }
+                map to idx
+            }
+            0x05, 0x06 -> null to idx
+            0x08 -> {
+                if (idx + 4 > d.size) return null
+                idx += 4
+                val map = mutableMapOf<String, Any?>()
+                while (idx + 3 <= d.size) {
+                    val len = ((d[idx].toInt() and 0xFF) shl 8) or (d[idx + 1].toInt() and 0xFF)
+                    idx += 2
+                    if (len == 0 && idx < d.size && (d[idx].toInt() and 0xFF) == 0x09) {
+                        idx += 1
+                        break
+                    }
+                    if (idx + len > d.size) break
+                    val key = String(d, idx, len, Charsets.UTF_8)
+                    idx += len
+                    val valPair = readValue(d, idx) ?: break
+                    map[key] = valPair.first
+                    idx = valPair.second
+                }
+                map to idx
+            }
+            else -> null
+        }
+    }
+
+    fun encodeString(s: String): ByteArray {
+        val utf = s.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(3 + utf.size)
+        out[0] = 0x02
+        out[1] = ((utf.size ushr 8) and 0xFF).toByte()
+        out[2] = (utf.size and 0xFF).toByte()
+        System.arraycopy(utf, 0, out, 3, utf.size)
+        return out
+    }
+
+    fun encodeNumber(n: Double): ByteArray {
+        val out = ByteArray(9)
+        out[0] = 0x00
+        var bits = java.lang.Double.doubleToRawLongBits(n)
+        for (i in 8 downTo 1) {
+            out[i] = (bits and 0xFF).toByte()
+            bits = bits ushr 8
+        }
+        return out
+    }
+
+    fun encodeNull(): ByteArray = byteArrayOf(0x05)
+
+    fun encodeObject(pairs: List<Pair<String, Any?>>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        baos.write(0x03)
+        for ((k, v) in pairs) {
+            val kf = k.toByteArray(Charsets.UTF_8)
+            baos.write((kf.size ushr 8) and 0xFF)
+            baos.write(kf.size and 0xFF)
+            baos.write(kf)
+            when (v) {
+                is String -> baos.write(encodeString(v))
+                is Number -> baos.write(encodeNumber(v.toDouble()))
+                else -> baos.write(encodeNull())
+            }
+        }
+        baos.write(0x00); baos.write(0x00); baos.write(0x09)
+        return baos.toByteArray()
+    }
+}
+
+interface RtmpSlotListener {
+    fun onStreamState(slotId: Int, active: Boolean, peerIp: String?, width: Int, height: Int)
+    fun onRecordingProgress(slotId: Int, bytes: Long, elapsedSec: Int)
+    fun onRtmpLog(slotId: Int, message: String)
+}
+
+/**
+ * Embedded pure-Kotlin RTMP TCP Server (1935..1938) + hardware MediaCodec H.264 decoder
+ * + optional MediaMuxer MP4 recording for Android 8.1.0+.
+ */
+class RtmpIngestManager(private val context: Context, private val basePort: Int = 1935) {
+    var listener: RtmpSlotListener? = null
+    private val slots = mutableMapOf<Int, RtmpSlotServer>()
+
+    fun portForSlot(slotId: Int): Int = basePort + maxOf(0, slotId - 1)
+
+    fun rtmpUrl(hostIp: String, slotId: Int): String = "rtmp://$hostIp:${portForSlot(slotId)}/live/cam$slotId"
+
+    @Synchronized
+    fun ensureListener(slotId: Int): RtmpSlotServer {
+        return slots.getOrPut(slotId) {
+            RtmpSlotServer(context, slotId, portForSlot(slotId)) { listener }.apply { start() }
+        }
+    }
+
+    fun attachSurface(slotId: Int, surface: Surface?) {
+        ensureListener(slotId).attachSurface(surface)
+    }
+
+    fun startLocalRecording(slotId: Int, cameraName: String, completion: (File?) -> Unit) {
+        ensureListener(slotId).startRecording(cameraName, completion)
+    }
+
+    fun stopLocalRecording(slotId: Int, completion: ((File?) -> Unit)? = null) {
+        slots[slotId]?.stopRecording(completion) ?: completion?.invoke(null)
+    }
+
+    @Synchronized
+    fun stopAll() {
+        slots.values.forEach { it.stop() }
+        slots.clear()
+    }
+}
+
+class RtmpSlotServer(
+    private val context: Context,
+    val slotId: Int,
+    val port: Int,
+    private val listenerProvider: () -> RtmpSlotListener?
+) {
+    private val main = Handler(Looper.getMainLooper())
+    private var serverSock: ServerSocket? = null
+    private var serverThread: Thread? = null
+    @Volatile private var stopped = false
+
+    private var activeClient: Socket? = null
+    private var surface: Surface? = null
+    private var codec: MediaCodec? = null
+    private var spsAnnexB: ByteArray? = null
+    private var ppsAnnexB: ByteArray? = null
+    private var naluLenSize = 4
+    private var videoWidth = 0
+    private var videoHeight = 0
+    private var streamActive = false
+    private var peerIp: String? = null
+    private var waitingKeyframeAfterReset = true
+
+    // MediaMuxer MP4 recording
+    private val muxLock = Any()
+    private var muxer: MediaMuxer? = null
+    private var muxTrackIdx = -1
+    private var muxStarted = false
+    private var recFile: File? = null
+    private var recStartMs = 0L
+    private var recBasePtsUs = -1L
+    private var recBytes = 0L
+    private var lastRecNotifyMs = 0L
+
+    private data class ChunkState(
+        var timestamp: Long = 0L,
+        var timestampDelta: Long = 0L,
+        var hasExtendedTs: Boolean = false,
+        var msgLength: Int = 0,
+        var msgType: Int = 0,
+        var msgStreamId: Int = 0,
+        val buffer: ByteArrayOutputStream = ByteArrayOutputStream()
+    )
+
+    fun start() {
+        if (serverThread != null) return
+        stopped = false
+        serverThread = Thread({
+            try {
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                ss.bind(InetSocketAddress(port))
+                serverSock = ss
+                emitLog("RTMP port $port dinlemede")
+                while (!stopped) {
+                    val client = ss.accept()
+                    handleClient(client)
+                }
+            } catch (e: Throwable) {
+                if (!stopped) emitLog("RTMP listener hata: ${e.message}")
+            }
+        }, "rtmp-accept-$slotId").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        stopped = true
+        stopRecording(null)
+        try { activeClient?.close() } catch (_: Throwable) {}
+        try { serverSock?.close() } catch (_: Throwable) {}
+        releaseCodec()
+    }
+
+    @Synchronized
+    fun attachSurface(newSurface: Surface?) {
+        surface = newSurface
+        releaseCodec()
+        if (newSurface != null && spsAnnexB != null && ppsAnnexB != null) {
+            configureCodec(spsAnnexB!!, ppsAnnexB!!)
+        }
+    }
+
+    fun startRecording(cameraName: String, completion: (File?) -> Unit) {
+        Thread({
+            synchronized(muxLock) {
+                val sps = spsAnnexB
+                val pps = ppsAnnexB
+                if (sps == null || pps == null) {
+                    main.post { completion(null) }
+                    return@synchronized
+                }
+                val dir = File(
+                    context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
+                    "PocketQuadStudio"
+                )
+                dir.mkdirs()
+                val safe = cameraName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+                val out = File(dir, "${safe}_$stamp.mp4")
+                if (out.exists()) out.delete()
+
+                try {
+                    val fmt = MediaFormat.createVideoFormat("video/avc", maxOf(640, videoWidth), maxOf(360, videoHeight))
+                    fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                    fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                    val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    val track = m.addTrack(fmt)
+                    m.start()
+                    muxer = m
+                    muxTrackIdx = track
+                    muxStarted = false
+                    recFile = out
+                    recStartMs = System.currentTimeMillis()
+                    recBasePtsUs = -1L
+                    recBytes = 0L
+                    lastRecNotifyMs = 0L
+                    main.post { completion(out) }
+                } catch (e: Throwable) {
+                    emitLog("MP4 kayit acilamadi: ${e.message}")
+                    main.post { completion(null) }
+                }
+            }
+        }, "mp4-start-$slotId").start()
+    }
+
+    fun stopRecording(completion: ((File?) -> Unit)?) {
+        Thread({
+            synchronized(muxLock) {
+                val f = recFile
+                val m = muxer
+                muxer = null
+                muxTrackIdx = -1
+                muxStarted = false
+                recFile = null
+                if (m != null) {
+                    try { m.stop() } catch (_: Throwable) {}
+                    try { m.release() } catch (_: Throwable) {}
+                }
+                main.post { completion?.invoke(f) }
+            }
+        }, "mp4-stop-$slotId").start()
+    }
+
+    private fun handleClient(sock: Socket) {
+        try { activeClient?.close() } catch (_: Throwable) {}
+        activeClient = sock
+        sock.tcpNoDelay = true
+        peerIp = sock.inetAddress?.hostAddress?.removePrefix("::ffff:")
+        emitLog("RTMP TCP baglandi: ${peerIp ?: "kamera"}")
+
+        try {
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+
+            // C0 + C1
+            val c0 = inp.read()
+            if (c0 != 3) throw EOFException("Bad RTMP version $c0")
+            val c1 = readExact(inp, 1536)
+            out.write(0x03)
+            out.write(ByteArray(1536))
+            out.write(c1)
+            out.flush()
+            // C2
+            readExact(inp, 1536)
+
+            var inChunkSize = 128
+            val states = mutableMapOf<Int, ChunkState>()
+
+            while (!stopped) {
+                val b0 = inp.read()
+                if (b0 < 0) break
+                val fmt = (b0 ushr 6) and 0x03
+                var csid = b0 and 0x3F
+                if (csid == 0) {
+                    val b1 = inp.read(); if (b1 < 0) break
+                    csid = 64 + b1
+                } else if (csid == 1) {
+                    val b1 = inp.read(); val b2 = inp.read()
+                    if (b1 < 0 || b2 < 0) break
+                    csid = 64 + b1 + b2 * 256
+                }
+
+                val st = states.getOrPut(csid) { ChunkState() }
+                var rawTs = 0L
+                when (fmt) {
+                    0 -> {
+                        val h = readExact(inp, 11)
+                        rawTs = ((h[0].toLong() and 0xFF) shl 16) or ((h[1].toLong() and 0xFF) shl 8) or (h[2].toLong() and 0xFF)
+                        st.msgLength = ((h[3].toInt() and 0xFF) shl 16) or ((h[4].toInt() and 0xFF) shl 8) or (h[5].toInt() and 0xFF)
+                        st.msgType = h[6].toInt() and 0xFF
+                        st.msgStreamId = (h[7].toInt() and 0xFF) or ((h[8].toInt() and 0xFF) shl 8) or ((h[9].toInt() and 0xFF) shl 16) or ((h[10].toInt() and 0xFF) shl 24)
+                    }
+                    1 -> {
+                        val h = readExact(inp, 7)
+                        rawTs = ((h[0].toLong() and 0xFF) shl 16) or ((h[1].toLong() and 0xFF) shl 8) or (h[2].toLong() and 0xFF)
+                        st.msgLength = ((h[3].toInt() and 0xFF) shl 16) or ((h[4].toInt() and 0xFF) shl 8) or (h[5].toInt() and 0xFF)
+                        st.msgType = h[6].toInt() and 0xFF
+                    }
+                    2 -> {
+                        val h = readExact(inp, 3)
+                        rawTs = ((h[0].toLong() and 0xFF) shl 16) or ((h[1].toLong() and 0xFF) shl 8) or (h[2].toLong() and 0xFF)
+                    }
+                }
+
+                if (fmt < 3) st.hasExtendedTs = (rawTs == 0xFFFFFFL)
+                var actualTs = rawTs
+                if (st.hasExtendedTs) {
+                    val ext = readExact(inp, 4)
+                    actualTs = ((ext[0].toLong() and 0xFF) shl 24) or ((ext[1].toLong() and 0xFF) shl 16) or ((ext[2].toLong() and 0xFF) shl 8) or (ext[3].toLong() and 0xFF)
+                }
+
+                when (fmt) {
+                    0 -> st.timestamp = actualTs
+                    1, 2 -> {
+                        st.timestampDelta = actualTs
+                        st.timestamp += actualTs
+                    }
+                    else -> if (st.buffer.size() == 0) st.timestamp += st.timestampDelta
+                }
+
+                val remaining = st.msgLength - st.buffer.size()
+                if (remaining < 0) break
+                val toRead = minOf(inChunkSize, remaining)
+                val chunk = readExact(inp, toRead)
+                st.buffer.write(chunk)
+
+                if (st.buffer.size() >= st.msgLength) {
+                    val payload = st.buffer.toByteArray()
+                    st.buffer.reset()
+                    when (st.msgType) {
+                        1 -> if (payload.size >= 4) {
+                            val sz = ((payload[0].toInt() and 0xFF) shl 24) or ((payload[1].toInt() and 0xFF) shl 16) or ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+                            if (sz in 1..65536) inChunkSize = sz
+                        }
+                        17, 20 -> {
+                            val cmdBytes = if (st.msgType == 17 && payload.isNotEmpty()) payload.copyOfRange(1, payload.size) else payload
+                            handleCommand(cmdBytes, st.msgStreamId, out)
+                        }
+                        9 -> handleVideoTag(payload, st.timestamp)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+            if (streamActive) {
+                streamActive = false
+                main.post { listenerProvider()?.onStreamState(slotId, false, peerIp, videoWidth, videoHeight) }
+            }
+        }
+    }
+
+    private fun handleCommand(cmdBytes: ByteArray, streamId: Int, out: OutputStream) {
+        val vals = Amf0.decodeValues(cmdBytes)
+        val cmd = vals.firstOrNull() as? String ?: return
+        val txId = (vals.getOrNull(1) as? Number)?.toDouble() ?: 0.0
+        emitLog("RTMP cmd: $cmd")
+
+        when (cmd) {
+            "connect" -> {
+                val win = byteArrayOf(0x00, 0x26, 0x25, 0xA0.toByte())
+                sendChunk(2, 5, 0, win, out)
+                sendChunk(2, 6, 0, win + byteArrayOf(0x02), out)
+                val resp = Amf0.encodeString("_result") +
+                    Amf0.encodeNumber(txId) +
+                    Amf0.encodeObject(listOf("fmsVer" to "FMS/3,5,7,7009", "capabilities" to 31)) +
+                    Amf0.encodeObject(listOf("level" to "status", "code" to "NetConnection.Connect.Success", "description" to "Connection succeeded.", "objectEncoding" to 0))
+                sendChunk(3, 20, 0, resp, out)
+            }
+            "FCPublish" -> {
+                sendChunk(3, 20, 0, Amf0.encodeString("_result") + Amf0.encodeNumber(txId) + Amf0.encodeNull(), out)
+                val onFc = Amf0.encodeString("onFCPublish") + Amf0.encodeNumber(0.0) + Amf0.encodeNull() +
+                    Amf0.encodeObject(listOf("level" to "status", "code" to "NetStream.Publish.Start", "description" to "FCPublish"))
+                sendChunk(3, 20, 0, onFc, out)
+            }
+            "releaseStream", "FCUnpublish" -> {
+                sendChunk(3, 20, 0, Amf0.encodeString("_result") + Amf0.encodeNumber(txId) + Amf0.encodeNull(), out)
+            }
+            "createStream" -> {
+                val resp = Amf0.encodeString("_result") + Amf0.encodeNumber(txId) + Amf0.encodeNull() + Amf0.encodeNumber(1.0)
+                sendChunk(3, 20, 0, resp, out)
+            }
+            "publish" -> {
+                val sid = if (streamId == 0) 1 else streamId
+                val begin = byteArrayOf(0x00, 0x00, ((sid ushr 24) and 0xFF).toByte(), ((sid ushr 16) and 0xFF).toByte(), ((sid ushr 8) and 0xFF).toByte(), (sid and 0xFF).toByte())
+                sendChunk(2, 4, 0, begin, out)
+                val status = Amf0.encodeString("onStatus") + Amf0.encodeNumber(0.0) + Amf0.encodeNull() +
+                    Amf0.encodeObject(listOf("level" to "status", "code" to "NetStream.Publish.Start", "description" to "Start publishing"))
+                sendChunk(5, 20, sid, status, out)
+            }
+        }
+    }
+
+    private fun sendChunk(csid: Int, msgType: Int, streamId: Int, payload: ByteArray, out: OutputStream) {
+        val hdr = ByteArray(12)
+        hdr[0] = (csid and 0x3F).toByte()
+        hdr[4] = ((payload.size ushr 16) and 0xFF).toByte()
+        hdr[5] = ((payload.size ushr 8) and 0xFF).toByte()
+        hdr[6] = (payload.size and 0xFF).toByte()
+        hdr[7] = (msgType and 0xFF).toByte()
+        hdr[8] = (streamId and 0xFF).toByte()
+        hdr[9] = ((streamId ushr 8) and 0xFF).toByte()
+        hdr[10] = ((streamId ushr 16) and 0xFF).toByte()
+        hdr[11] = ((streamId ushr 24) and 0xFF).toByte()
+
+        val baos = ByteArrayOutputStream()
+        baos.write(hdr)
+        var off = 0
+        while (off < payload.size) {
+            if (off > 0) baos.write(0xC0 or (csid and 0x3F))
+            val end = minOf(off + 128, payload.size)
+            baos.write(payload, off, end - off)
+            off = end
+        }
+        out.write(baos.toByteArray())
+        out.flush()
+    }
+
+    private fun handleVideoTag(payload: ByteArray, tsMs: Long) {
+        if (payload.size < 5) return
+        val codecId = payload[0].toInt() and 0x0F
+        if (codecId != 7) return // AVC / H.264
+        val packetType = payload[1].toInt() and 0xFF
+
+        if (packetType == 0x00) {
+            parseAvcDecoderConfig(payload, 5)
+            return
+        }
+
+        if (packetType == 0x01) {
+            val sps = spsAnnexB ?: return
+            val pps = ppsAnnexB ?: return
+            val ctsMs = ((payload[2].toInt() and 0xFF) shl 16) or ((payload[3].toInt() and 0xFF) shl 8) or (payload[4].toInt() and 0xFF)
+            val signedCts = if ((ctsMs and 0x800000) != 0) ctsMs or -0x1000000 else ctsMs
+            val ptsUs = (tsMs + signedCts) * 1000L
+
+            val converted = avccToAnnexB(payload, 5, naluLenSize) ?: return
+            val annexB = converted.first
+            val isKey = converted.second
+
+            if (!streamActive) {
+                streamActive = true
+                main.post { listenerProvider()?.onStreamState(slotId, true, peerIp, videoWidth, videoHeight) }
+            }
+
+            feedDecoder(annexB, ptsUs, isKey, sps, pps)
+            writeMuxerSample(annexB, ptsUs, isKey)
+        }
+    }
+
+    private fun parseAvcDecoderConfig(cfg: ByteArray, start: Int) {
+        if (start + 7 > cfg.size) return
+        naluLenSize = (cfg[start + 4].toInt() and 0x03) + 1
+        val numSps = cfg[start + 5].toInt() and 0x1F
+        var off = start + 6
+        val spsBaos = ByteArrayOutputStream()
+        for (i in 0 until numSps) {
+            if (off + 2 > cfg.size) return
+            val len = ((cfg[off].toInt() and 0xFF) shl 8) or (cfg[off + 1].toInt() and 0xFF)
+            off += 2
+            if (off + len > cfg.size) return
+            spsBaos.write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+            spsBaos.write(cfg, off, len)
+            off += len
+        }
+        if (off >= cfg.size) return
+        val numPps = cfg[off].toInt() and 0xFF
+        off += 1
+        val ppsBaos = ByteArrayOutputStream()
+        for (i in 0 until numPps) {
+            if (off + 2 > cfg.size) return
+            val len = ((cfg[off].toInt() and 0xFF) shl 8) or (cfg[off + 1].toInt() and 0xFF)
+            off += 2
+            if (off + len > cfg.size) return
+            ppsBaos.write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+            ppsBaos.write(cfg, off, len)
+            off += len
+        }
+        val sps = spsBaos.toByteArray()
+        val pps = ppsBaos.toByteArray()
+        if (sps.isEmpty() || pps.isEmpty()) return
+
+        synchronized(this) {
+            spsAnnexB = sps
+            ppsAnnexB = pps
+            waitingKeyframeAfterReset = true
+            if (surface != null) {
+                configureCodec(sps, pps)
+            }
+        }
+        emitLog("RTMP H.264 SPS/PPS alindi")
+    }
+
+    @Synchronized
+    private fun configureCodec(sps: ByteArray, pps: ByteArray) {
+        val surf = surface ?: return
+        releaseCodec()
+        try {
+            val fmt = MediaFormat.createVideoFormat("video/avc", maxOf(640, videoWidth), maxOf(360, videoHeight))
+            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+            fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            val c = MediaCodec.createDecoderByType("video/avc")
+            c.configure(fmt, surf, null, 0)
+            c.start()
+            codec = c
+            waitingKeyframeAfterReset = true
+        } catch (e: Throwable) {
+            emitLog("MediaCodec hata: ${e.message}")
+            releaseCodec()
+        }
+    }
+
+    @Synchronized
+    private fun releaseCodec() {
+        val c = codec
+        codec = null
+        if (c != null) {
+            try { c.stop() } catch (_: Throwable) {}
+            try { c.release() } catch (_: Throwable) {}
+        }
+    }
+
+    @Synchronized
+    private fun feedDecoder(annexB: ByteArray, ptsUs: Long, isKey: Boolean, sps: ByteArray, pps: ByteArray) {
+        if (surface == null) return
+        if (codec == null) configureCodec(sps, pps)
+        val c = codec ?: return
+        if (waitingKeyframeAfterReset) {
+            if (!isKey) return
+            waitingKeyframeAfterReset = false
+        }
+        try {
+            val inIdx = c.dequeueInputBuffer(8000L)
+            if (inIdx >= 0) {
+                val buf = c.getInputBuffer(inIdx)
+                if (buf != null) {
+                    buf.clear()
+                    buf.put(annexB)
+                    c.queueInputBuffer(inIdx, 0, annexB.size, maxOf(0L, ptsUs), if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                }
+            }
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val outIdx = c.dequeueOutputBuffer(info, 0L)
+                when {
+                    outIdx >= 0 -> c.releaseOutputBuffer(outIdx, true)
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = c.outputFormat
+                        val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                        val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
+                            videoWidth = w
+                            videoHeight = h
+                            main.post { listenerProvider()?.onStreamState(slotId, true, peerIp, w, h) }
+                        }
+                    }
+                    else -> break
+                }
+            }
+        } catch (_: Throwable) {
+            releaseCodec()
+        }
+    }
+
+    private fun writeMuxerSample(annexB: ByteArray, ptsUs: Long, isKey: Boolean) {
+        synchronized(muxLock) {
+            val m = muxer ?: return
+            if (muxTrackIdx < 0) return
+            if (!muxStarted) {
+                if (!isKey) return
+                muxStarted = true
+                recBasePtsUs = ptsUs
+            }
+            val relPts = maxOf(0L, ptsUs - recBasePtsUs)
+            val info = MediaCodec.BufferInfo().apply {
+                offset = 0
+                size = annexB.size
+                presentationTimeUs = relPts
+                flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            }
+            try {
+                m.writeSampleData(muxTrackIdx, ByteBuffer.wrap(annexB), info)
+                recBytes += annexB.size
+                val now = System.currentTimeMillis()
+                if (now - lastRecNotifyMs >= 1000L) {
+                    lastRecNotifyMs = now
+                    val elapsed = ((now - recStartMs) / 1000L).toInt()
+                    val b = recBytes
+                    main.post { listenerProvider()?.onRecordingProgress(slotId, b, elapsed) }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun avccToAnnexB(data: ByteArray, start: Int, lenSize: Int): Pair<ByteArray, Boolean>? {
+        val baos = ByteArrayOutputStream(data.size - start + 16)
+        var off = start
+        var isKey = false
+        while (off + lenSize <= data.size) {
+            var naluLen = 0
+            for (i in 0 until lenSize) {
+                naluLen = (naluLen shl 8) or (data[off + i].toInt() and 0xFF)
+            }
+            off += lenSize
+            if (naluLen <= 0 || off + naluLen > data.size) break
+            val naluType = data[off].toInt() and 0x1F
+            if (naluType == 5) isKey = true
+            baos.write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+            baos.write(data, off, naluLen)
+            off += naluLen
+        }
+        val out = baos.toByteArray()
+        return if (out.isNotEmpty()) out to isKey else null
+    }
+
+    private fun readExact(inp: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var read = 0
+        while (read < count) {
+            val n = inp.read(buf, read, count - read)
+            if (n < 0) throw EOFException("Unexpected EOF")
+            read += n
+        }
+        return buf
+    }
+
+    private fun emitLog(msg: String) {
+        main.post { listenerProvider()?.onRtmpLog(slotId, msg) }
+    }
+}

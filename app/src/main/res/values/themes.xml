@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PocketQuadStudio" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/studio_bg</item>
+        <item name="android:colorBackground">@color/studio_bg</item>
+        <item name="android:statusBarColor">@color/topbar_bg</item>
+        <item name="android:navigationBarColor">@color/studio_bg</item>
+        <item name="colorAccent">#22D3EE</item>
+    </style>
+</resources>

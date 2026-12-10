@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="studio_bg">#060A12</color>
+    <color name="topbar_bg">#0D131F</color>
+    <color name="card_bg">#0F1726</color>
+</resources>
