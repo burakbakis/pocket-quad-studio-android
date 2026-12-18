@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        studio.destroy()
+        studio.release()
     }
 
     private fun buildTopbar(): View {
@@ -230,12 +230,12 @@ class MainActivity : AppCompatActivity() {
                 context = this,
                 camId = id,
                 studio = studio,
-                onConnectTap = { slotId ->
-                    studio.selectedCameraId = slotId
+                onConnectTap = {
+                    studio.selectedCameraId = id
                     openBleWithPermissionCheck()
                 },
-                onOpenSlider = { slotId ->
-                    studio.setSliderSlot(slotId)
+                onOpenSlider = {
+                    studio.setSliderSlot(id)
                     switchScreen(1)
                 },
                 onOpenControl = { slotId ->
