@@ -1,6 +1,9 @@
 package com.pocketquad.studio
 
 import com.pocketquad.studio.protocol.DumlCodec
+import com.pocketquad.studio.protocol.EdelkroneSliderBle
+import com.pocketquad.studio.protocol.SetupCodec
+import com.pocketquad.studio.studio.MotionEngine
 import com.pocketquad.studio.video.Amf0
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -130,5 +133,76 @@ class DumlAndRtmpTest {
         val props = values[2] as Map<*, *>
         assertEquals("live", props["app"])
         assertEquals("FMLE/3.0", props["flashVer"])
+    }
+
+    @Test
+    fun setupCodecPayloadsMatchHardwareSpec() {
+        val fmt = SetupCodec.buildVideoFormatPayload("1080p_9_16", 25)
+        assertEquals(5, fmt.size)
+        assertEquals(0x42, fmt[0].toInt() and 0xFF)
+        assertEquals(0x02, fmt[1].toInt() and 0xFF)
+        assertEquals("1080p_9_16", SetupCodec.findResolutionKeyByCode(0x42))
+        assertEquals(25, SetupCodec.findFpsByCode(0x02))
+
+        val shutter = SetupCodec.buildManualShutterPayload(50)
+        assertEquals(7, shutter.size)
+        assertEquals(0x8032, DumlCodec.readU16LE(shutter, 1))
+
+        val wb = SetupCodec.buildWhiteBalancePayload("custom", 5600)
+        assertEquals(5, wb.size)
+        assertEquals(0x06, wb[0].toInt() and 0xFF)
+        assertEquals(56, wb[1].toInt() and 0xFF)
+
+        val audioMono = SetupCodec.buildAudioChannelPayload("mono")
+        assertEquals(0x01, audioMono[6].toInt() and 0xFF)
+    }
+
+    @Test
+    fun edelkronePacketChecksumAndCurve() {
+        val statusPkt = EdelkroneSliderBle.buildStatusGet()
+        assertEquals(4, statusPkt.size)
+        assertEquals(2, statusPkt[0].toInt() and 0xFF)
+        assertEquals(15, statusPkt[1].toInt() and 0xFF)
+        // Checksum = 2 + 15 = 17
+        assertEquals(0, statusPkt[2].toInt() and 0xFF)
+        assertEquals(17, statusPkt[3].toInt() and 0xFF)
+
+        val move = EdelkroneSliderBle.buildNumericMove(12.5)
+        assertEquals(42, move[1].toInt() and 0xFF)
+
+        val (startP, startV) = EdelkroneSliderBle.evalCurve(0.0, "quintic")
+        val (midP, midV) = EdelkroneSliderBle.evalCurve(0.5, "quintic")
+        val (endP, endV) = EdelkroneSliderBle.evalCurve(1.0, "quintic")
+        assertEquals(0.0, startP, 0.0001)
+        assertEquals(0.0, startV, 0.0001)
+        assertEquals(0.5, midP, 0.0001)
+        assertTrue(midV > 1.0)
+        assertEquals(1.0, endP, 0.0001)
+        assertEquals(0.0, endV, 0.0001)
+    }
+
+    @Test
+    fun motionEngineProgressionAndSwap() {
+        val m = MotionEngine()
+        m.pointA = MotionEngine.MotionPoint(-20.0, 0.0, 1.0, 1.0)
+        m.pointB = MotionEngine.MotionPoint(20.0, 5.0, 2.0, 11.0)
+        m.durationSec = 10.0
+        m.alignBeforeStart = false
+        m.loopMode = "once"
+
+        val phase = m.start(0.0, 0.0)
+        assertEquals("running_ab", phase)
+
+        val mid = m.step(0.0, 2.5, 5.0)
+        assertEquals(0.5, m.progress, 0.01)
+        assertEquals(1.5, mid.zoomCmd ?: 0.0, 0.05)
+
+        val done = m.step(20.0, 5.0, 5.0)
+        assertTrue(done.completed)
+        assertEquals("idle", m.phase)
+
+        m.swapPoints()
+        assertEquals(20.0, m.pointA.pan, 0.001)
+        assertEquals(-20.0, m.pointB.pan, 0.001)
     }
 }

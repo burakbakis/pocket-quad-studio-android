@@ -1,15 +1,21 @@
 package com.pocketquad.studio.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.pocketquad.studio.protocol.DumlCodec
@@ -19,16 +25,100 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Per-camera quad/solo tile with hardware TextureView video, HUD top/bottom bars,
- * and a middle touchOverlay layer strictly below HUD controls (zero button/gesture interference).
+ * Custom vertical bar gauge used symmetrically for Left Battery % and Right Audio VU meter.
+ */
+class VerticalBarGauge(context: Context, private val isVu: Boolean) : View(context) {
+    var level: Float = if (isVu) 0f else 1f
+        set(value) { field = value.coerceIn(0f, 1f); invalidate() }
+    var peak: Float = 0f
+        set(value) { field = value.coerceIn(0f, 1f); invalidate() }
+    var labelText: String = if (isVu) "-∞" else "100%"
+        set(value) { field = value; invalidate() }
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(185, 5, 9, 15) }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.argb(190, 51, 65, 85)
+    }
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0B1320") }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val peakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CBD5E1")
+        textSize = 9f * context.resources.displayMetrics.density
+        typeface = Typeface.MONOSPACE
+        textAlign = Paint.Align.CENTER
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w < 4f || h < 12f) return
+        val d = resources.displayMetrics.density
+        val r = 6f * d
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, borderPaint)
+
+        val pad = 4f * d
+        val txtH = 11f * d
+        val barL = (w - 9f * d) / 2f
+        val barR = barL + 9f * d
+        val barT = pad
+        val barB = max(barT + 10f, h - txtH - pad)
+
+        canvas.drawRoundRect(barL, barT, barR, barB, 2f * d, 2f * d, trackPaint)
+
+        val fillH = (barB - barT) * level
+        if (fillH > 0.5f) {
+            fillPaint.color = if (isVu) {
+                when {
+                    level > 0.85f -> Color.parseColor("#EF4444")
+                    level > 0.65f -> Color.parseColor("#EAB308")
+                    else -> Color.parseColor("#22C55E")
+                }
+            } else {
+                when {
+                    level <= 0.20f -> Color.parseColor("#EF4444")
+                    level <= 0.40f -> Color.parseColor("#F59E0B")
+                    else -> Color.parseColor("#22C55E")
+                }
+            }
+            canvas.drawRoundRect(barL, barB - fillH, barR, barB, 2f * d, 2f * d, fillPaint)
+        }
+
+        if (isVu && peak > 0.02f) {
+            val py = barB - (barB - barT) * peak
+            canvas.drawRect(barL, py - 1.5f * d, barR, py + 1.5f * d, peakPaint)
+        }
+
+        textPaint.color = if ((isVu && level > 0.85f) || (!isVu && level <= 0.20f)) {
+            Color.parseColor("#F87171")
+        } else {
+            Color.parseColor("#CBD5E1")
+        }
+        canvas.drawText(labelText, w / 2f, h - 3f * d, textPaint)
+    }
+}
+
+/**
+ * Per-camera quad/solo tile matching the unified PC layout:
+ *  - Top-center: • REC + TAB ISO
+ *  - Middle-left: Vertical Battery Gauge
+ *  - Middle-right: Vertical Audio VU Meter + PAN/TILT HUD directly above bottom-right buttons
+ *  - Cam 2 Bottom-left: Large A/B/C/D Speaker Thumbnail Buttons (Tap=Recall, Hold>=3s=Save+Screenshot)
  */
 class CameraTileView(
     context: Context,
     val camId: Int,
     private val studio: CameraStudioModel,
-    private val onConnectTap: () -> Unit
+    private val onConnectTap: () -> Unit,
+    private val onOpenSlider: () -> Unit,
+    private val onOpenControl: (Int) -> Unit,
+    private val onRenameTap: (Int) -> Unit
 ) : FrameLayout(context) {
 
     private val surfaceView = H264SurfaceView(context)
@@ -39,23 +129,45 @@ class CameraTileView(
 
     private val placeholderLabel = TextView(context)
     private val offlineLayout = LinearLayout(context)
+    private val offlineNameLabel = TextView(context)
 
-    private val topHud = LinearLayout(context)
+    // Top Bar (3 zones: left, center REC/ISO, right)
+    private val topHud = FrameLayout(context)
     private val nameLabel = TextView(context)
     private val orientBtn = makeHudButton(context, "16:9")
     private val fpsLabel = TextView(context)
     private val zoomLabel = TextView(context)
-    private val recBadge = TextView(context)
-    private val batLabel = TextView(context)
-    private val closeBtn = makeHudButton(context, "✕")
-
-    private val bottomHud = LinearLayout(context)
+    private val sliderBadge = TextView(context)
     private val recBtn = makeHudButton(context, "• REC")
     private val isoBtn = makeHudButton(context, "TAB ISO")
+    private val recBadge = TextView(context)
+    private val ctrlJumpBtn = makeHudButton(context, "🎛")
     private val angleBtn = makeHudButton(context, "↺")
+    private val closeBtn = makeHudButton(context, "✕")
+
+    // Middle Symmetrical Gauges + Track Banner + Angle HUD
+    private val batGauge = VerticalBarGauge(context, isVu = false)
+    private val vuGauge = VerticalBarGauge(context, isVu = true)
+    private val angleHud = TextView(context)
+    private val middleRightCol = LinearLayout(context)
+
+    // Bottom Bar
+    private val bottomHud = LinearLayout(context)
+    private val speakerButtons = linkedMapOf<String, FrameLayout>()
+    private val speakerThumbs = linkedMapOf<String, ImageView>()
+    private val speakerProgress = linkedMapOf<String, View>()
+    private val speakerBadges = linkedMapOf<String, TextView>()
+    private val sliderJumpBtn = makeHudButton(context, "🎞 Slider")
+    private val audioBtn = makeHudButton(context, "🔇")
     private val afBtn = makeHudButton(context, "AF-C")
     private val trackBtn = makeHudButton(context, "Track")
     private val soloBtn = makeHudButton(context, "Solo")
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var holdingKey: String? = null
+    private var holdCompleted = false
+    private var holdStartedAtMs = 0L
+    private var holdAnimRunnable: Runnable? = null
 
     private val bgDrawable = GradientDrawable().apply {
         setColor(Color.parseColor("#060A12"))
@@ -84,7 +196,7 @@ class CameraTileView(
         placeholderLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         addView(placeholderLabel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // 3. Dedicated Touch + Track/Focus Overlay Layer (strictly BELOW HUD buttons)
+        // 3. Dedicated Touch + Track/Focus Overlay Layer
         trackBoxView.background = GradientDrawable().apply {
             setColor(Color.TRANSPARENT)
             setStroke(dp(2), Color.parseColor("#22C55E"))
@@ -112,16 +224,16 @@ class CameraTileView(
         touchOverlay.setOnTouchListener { _, ev -> handleFeedTouch(ev) }
         addView(touchOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // 4. Offline view
+        // 4. Offline view (supports clicking name to rename even offline)
         offlineLayout.orientation = LinearLayout.VERTICAL
         offlineLayout.gravity = Gravity.CENTER
-        val offText = TextView(context).apply {
-            text = "Cam $camId Cevrimdisi"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 0, 0, dp(8))
-        }
+        offlineNameLabel.text = "Cam $camId Cevrimdisi"
+        offlineNameLabel.textSize = 13f
+        offlineNameLabel.setTypeface(null, Typeface.BOLD)
+        offlineNameLabel.setTextColor(Color.parseColor("#CBD5E1"))
+        offlineNameLabel.setPadding(dp(8), dp(4), dp(8), dp(8))
+        offlineNameLabel.setOnClickListener { onRenameTap(camId) }
+
         val connBtn = Button(context).apply {
             text = "Kamera Bagla"
             textSize = 12f
@@ -131,63 +243,131 @@ class CameraTileView(
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { onConnectTap() }
         }
-        offlineLayout.addView(offText)
+        offlineLayout.addView(offlineNameLabel)
         offlineLayout.addView(connBtn)
         addView(offlineLayout, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // 5. Top HUD Bar
-        topHud.orientation = LinearLayout.HORIZONTAL
-        topHud.gravity = Gravity.CENTER_VERTICAL
-        topHud.setBackgroundColor(Color.argb(170, 5, 9, 15))
+        // 5. Top HUD Bar (Left info, Center REC/TAB ISO, Right controls)
+        topHud.setBackgroundColor(Color.argb(175, 5, 9, 15))
         topHud.setPadding(dp(6), dp(3), dp(6), dp(3))
 
+        val topLeft = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         nameLabel.textSize = 11f
         nameLabel.setTypeface(null, Typeface.BOLD)
         nameLabel.setTextColor(Color.WHITE)
         nameLabel.maxLines = 1
+        nameLabel.setOnClickListener { onRenameTap(camId) }
+        val renameBtn = makeHudButton(context, "✎").apply { setOnClickListener { onRenameTap(camId) } }
 
         fpsLabel.textSize = 10f
         fpsLabel.setTextColor(Color.parseColor("#CBD5E1"))
-        fpsLabel.setPadding(dp(4), 0, dp(4), 0)
+        fpsLabel.setPadding(dp(4), 0, dp(3), 0)
 
         zoomLabel.textSize = 10f
         zoomLabel.setTextColor(Color.parseColor("#FDE047"))
-        zoomLabel.setPadding(dp(2), 0, dp(4), 0)
+        zoomLabel.setPadding(dp(2), 0, dp(3), 0)
 
+        sliderBadge.text = "SLIDER"
+        sliderBadge.textSize = 9f
+        sliderBadge.setTypeface(null, Typeface.BOLD)
+        sliderBadge.setTextColor(Color.parseColor("#7DD3FC"))
+        sliderBadge.background = roundBg("#0E4A6E", 4)
+        sliderBadge.setPadding(dp(4), dp(1), dp(4), dp(1))
+
+        orientBtn.setOnClickListener { studio.toggleOrientationOverride(camId) }
+        topLeft.addView(nameLabel)
+        topLeft.addView(renameBtn, marginParams(dp(3)))
+        topLeft.addView(orientBtn, marginParams(dp(3)))
+        topLeft.addView(fpsLabel)
+        topLeft.addView(zoomLabel)
+        topLeft.addView(sliderBadge)
+
+        val topCenter = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        recBtn.setOnClickListener { studio.toggleRecord(camId) }
+        isoBtn.setOnClickListener { studio.toggleTabletRecord(camId) }
+        topCenter.addView(recBtn, marginParams(dp(4)))
+        topCenter.addView(isoBtn)
+
+        val topRight = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         recBadge.text = " ● REC "
-        recBadge.textSize = 10f
+        recBadge.textSize = 9f
         recBadge.setTypeface(null, Typeface.BOLD)
         recBadge.setTextColor(Color.WHITE)
         recBadge.background = roundBg("#DC2626", 4)
         recBadge.visibility = View.GONE
 
-        batLabel.textSize = 10f
-        batLabel.setTextColor(Color.WHITE)
-        batLabel.setPadding(dp(5), 0, dp(5), 0)
-
-        orientBtn.setOnClickListener { studio.toggleOrientationOverride(camId) }
+        ctrlJumpBtn.setOnClickListener { onOpenControl(camId) }
+        angleBtn.setOnClickListener { studio.recenter(camId) }
         closeBtn.setOnClickListener { studio.disconnectCamera(camId) }
+        topRight.addView(recBadge, marginParams(dp(3)))
+        topRight.addView(ctrlJumpBtn, marginParams(dp(3)))
+        topRight.addView(angleBtn, marginParams(dp(3)))
+        topRight.addView(closeBtn)
 
-        val topSpacer = View(context)
-        topHud.addView(nameLabel)
-        topHud.addView(orientBtn, marginParams(dp(4)))
-        topHud.addView(fpsLabel)
-        topHud.addView(zoomLabel)
-        topHud.addView(topSpacer, LinearLayout.LayoutParams(0, 1, 1f))
-        topHud.addView(recBadge)
-        topHud.addView(batLabel)
-        topHud.addView(closeBtn)
+        topHud.addView(topLeft, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+        topHud.addView(topCenter, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        topHud.addView(topRight, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
         addView(topHud, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
-        // 6. Bottom HUD Bar
+        // 6. Symmetrical Vertical Battery (Left) & Audio VU + PAN/TILT HUD (Right, above bottom-right buttons)
+        addView(batGauge, LayoutParams(dp(26), dp(96), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = dp(6)
+        })
+
+        middleRightCol.orientation = LinearLayout.VERTICAL
+        middleRightCol.gravity = Gravity.END
+        angleHud.text = "PAN 0° TILT 0°"
+        angleHud.textSize = 10f
+        angleHud.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        angleHud.setTextColor(Color.parseColor("#E2E8F0"))
+        angleHud.background = GradientDrawable().apply {
+            setColor(Color.argb(195, 7, 11, 18))
+            setStroke(dp(1), Color.argb(210, 51, 65, 85))
+            cornerRadius = dp(5).toFloat()
+        }
+        angleHud.setPadding(dp(6), dp(2), dp(6), dp(2))
+
+        middleRightCol.addView(vuGauge, LinearLayout.LayoutParams(dp(26), dp(88)).apply { bottomMargin = dp(5) })
+        middleRightCol.addView(angleHud, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        addView(middleRightCol, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.BOTTOM).apply {
+            rightMargin = dp(6)
+            bottomMargin = dp(48)
+        })
+
+        // 7. Bottom HUD Bar (Cam 2 A/B/C/D Thumbnails on Left, Action Buttons on Right)
         bottomHud.orientation = LinearLayout.HORIZONTAL
         bottomHud.gravity = Gravity.CENTER_VERTICAL
-        bottomHud.setBackgroundColor(Color.argb(180, 5, 9, 15))
+        bottomHud.setBackgroundColor(Color.argb(185, 5, 9, 15))
         bottomHud.setPadding(dp(6), dp(4), dp(6), dp(4))
 
-        recBtn.setOnClickListener { studio.toggleRecord(camId) }
-        isoBtn.setOnClickListener { studio.toggleTabletRecord(camId) }
-        angleBtn.setOnClickListener { studio.recenter(camId) }
+        if (camId == 2) {
+            for (key in listOf("A", "B", "C", "D")) {
+                val holder = buildSpeakerThumbButton(key)
+                speakerButtons[key] = holder
+                bottomHud.addView(holder, LinearLayout.LayoutParams(dp(58), dp(34)).apply { marginEnd = dp(4) })
+            }
+        } else {
+            for (preset in studio.presets.take(3)) {
+                val pBtn = makeHudButton(context, preset.name).apply {
+                    setOnClickListener { studio.recallPreset(preset, camId) }
+                }
+                bottomHud.addView(pBtn, marginParams(dp(3)))
+            }
+        }
+
+        val botSpacer = View(context)
+        sliderJumpBtn.background = roundBg("#0E7490", 5)
+        sliderJumpBtn.setOnClickListener { onOpenSlider() }
+        audioBtn.setOnClickListener { studio.toggleAudioMonitor(camId) }
         afBtn.setOnClickListener {
             studio.selectedCameraId = camId
             studio.tapFocusArmed = !studio.tapFocusArmed
@@ -202,15 +382,130 @@ class CameraTileView(
             studio.onStateChanged?.invoke()
         }
 
-        val botSpacer = View(context)
-        bottomHud.addView(recBtn, marginParams(dp(3)))
-        bottomHud.addView(isoBtn, marginParams(dp(3)))
-        bottomHud.addView(angleBtn, marginParams(dp(3)))
         bottomHud.addView(botSpacer, LinearLayout.LayoutParams(0, 1, 1f))
+        bottomHud.addView(sliderJumpBtn, marginParams(dp(3)))
+        bottomHud.addView(audioBtn, marginParams(dp(3)))
         bottomHud.addView(afBtn, marginParams(dp(3)))
         bottomHud.addView(trackBtn, marginParams(dp(3)))
         bottomHud.addView(soloBtn)
         addView(bottomHud, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+    }
+
+    private fun buildSpeakerThumbButton(key: String): FrameLayout {
+        val btn = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#132033"))
+                setStroke(dp(2), Color.parseColor("#334155"))
+                cornerRadius = dp(6).toFloat()
+            }
+            clipChildren = true
+            isClickable = true
+        }
+        val thumb = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val progFill = View(context).apply {
+            setBackgroundColor(Color.argb(155, 245, 158, 11))
+            visibility = View.GONE
+        }
+        val badge = TextView(context).apply {
+            text = key
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundBg("#B0070B12", 4)
+            setPadding(dp(6), dp(1), dp(6), dp(1))
+        }
+        btn.addView(thumb, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        btn.addView(progFill, LayoutParams(0, LayoutParams.MATCH_PARENT, Gravity.START))
+        btn.addView(badge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+
+        speakerThumbs[key] = thumb
+        speakerProgress[key] = progFill
+        speakerBadges[key] = badge
+
+        btn.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    startSpeakerHold(key)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    finishSpeakerHold(key, canceled = false)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    finishSpeakerHold(key, canceled = true)
+                    true
+                }
+                else -> false
+            }
+        }
+        return btn
+    }
+
+    private fun startSpeakerHold(key: String) {
+        cancelSpeakerHoldOnly()
+        holdingKey = key
+        holdCompleted = false
+        holdStartedAtMs = System.currentTimeMillis()
+        val fill = speakerProgress[key]
+        val parentW = max(1, speakerButtons[key]?.width ?: dp(58))
+        fill?.visibility = View.VISIBLE
+
+        val ticker = object : Runnable {
+            override fun run() {
+                if (holdingKey != key) return
+                val elapsed = System.currentTimeMillis() - holdStartedAtMs
+                val frac = (elapsed / 3000.0).coerceIn(0.0, 1.0)
+                fill?.let {
+                    val lp = it.layoutParams
+                    lp.width = (parentW * frac).roundToInt()
+                    it.layoutParams = lp
+                }
+                if (elapsed >= 3000L) {
+                    holdCompleted = true
+                    fill?.visibility = View.GONE
+                    studio.setSpeakerPreset(key)
+                    return
+                }
+                uiHandler.postDelayed(this, 40L)
+            }
+        }
+        holdAnimRunnable = ticker
+        uiHandler.post(ticker)
+    }
+
+    private fun finishSpeakerHold(key: String, canceled: Boolean) {
+        val wasCompleted = holdCompleted && holdingKey == key
+        val sameKey = holdingKey == key
+        cancelSpeakerHoldOnly()
+        if (!canceled && sameKey && !wasCompleted) {
+            studio.recallSpeakerPreset(key)
+        }
+    }
+
+    private fun cancelSpeakerHoldOnly() {
+        holdingKey?.let { k -> speakerProgress[k]?.visibility = View.GONE }
+        holdAnimRunnable?.let { uiHandler.removeCallbacks(it) }
+        holdAnimRunnable = null
+        holdingKey = null
+        holdCompleted = false
+    }
+
+    fun captureThumbnailBitmap(): Bitmap? = surfaceView.captureThumbnailBitmap(144, 84)
+
+    fun reattachSurface() {
+        surfaceView.currentSurface()?.let { studio.attachSurface(camId, it) }
+    }
+
+    fun refreshVu() {
+        val cam = studio.camera(camId) ?: return
+        vuGauge.level = cam.audioLevel.toFloat()
+        vuGauge.peak = cam.audioPeak.toFloat()
+        vuGauge.labelText = if (cam.audioDb <= -58.0) "-∞" else "${cam.audioDb.roundToInt()}"
     }
 
     fun refresh() {
@@ -229,10 +524,13 @@ class CameraTileView(
         offlineLayout.visibility = if (cam.online) View.GONE else View.VISIBLE
         topHud.visibility = if (cam.online) View.VISIBLE else View.GONE
         bottomHud.visibility = if (cam.online) View.VISIBLE else View.GONE
+        batGauge.visibility = if (cam.online) View.VISIBLE else View.GONE
+        middleRightCol.visibility = if (cam.online) View.VISIBLE else View.GONE
         surfaceView.visibility = if (cam.online && cam.streaming) View.VISIBLE else View.INVISIBLE
         placeholderLabel.visibility = if (cam.online && !cam.streaming) View.VISIBLE else View.GONE
 
         if (!cam.online) {
+            offlineNameLabel.text = "${cam.slotLabel} (Cevrimdisi)"
             trackBoxView.visibility = View.GONE
             focusReticleView.visibility = View.GONE
             return
@@ -248,20 +546,34 @@ class CameraTileView(
         nameLabel.text = cam.name
         orientBtn.text = cam.orientation.badgeText
         orientBtn.background = roundBg(
-            if (cam.orientation == DumlCodec.CameraOrientation.PORTRAIT) "#7C3AED" else "#1E293B",
-            4
+            if (cam.orientation == DumlCodec.CameraOrientation.PORTRAIT) "#7C3AED" else "#1E293B", 4
         )
         fpsLabel.text = "${cam.targetFps}p"
         zoomLabel.text = String.format("%.1fx", cam.zoom)
+        val isSliderCam = camId == studio.sliderSlotId
+        sliderBadge.visibility = if (isSliderCam) View.VISIBLE else View.GONE
+        sliderJumpBtn.visibility = if (isSliderCam) View.VISIBLE else View.GONE
+
         recBadge.visibility = if (cam.recording) View.VISIBLE else View.GONE
-        batLabel.text = "${cam.battery}%"
-        batLabel.setTextColor(if (cam.battery <= 35) Color.parseColor("#F87171") else Color.WHITE)
+
+        batGauge.level = (cam.battery / 100f).coerceIn(0f, 1f)
+        batGauge.labelText = "${cam.battery}%"
+        refreshVu()
+        angleHud.text = String.format("PAN %+.0f° TILT %+.0f°", cam.pan, cam.tilt)
+
+        // Avoid shifting middleRightCol over Solo HUD
+        val mrLp = middleRightCol.layoutParams as LayoutParams
+        mrLp.bottomMargin = dp(if (camId == 2 && isSolo) 62 else 48)
+        middleRightCol.layoutParams = mrLp
 
         recBtn.text = if (cam.recording) "■ STOP" else "• REC"
         recBtn.background = roundBg(if (cam.recording) "#DC2626" else "#1E293B", 5)
 
         isoBtn.text = if (cam.tabletRecording) "■ ISO" else "TAB ISO"
         isoBtn.background = roundBg(if (cam.tabletRecording) "#EA580C" else "#1E293B", 5)
+
+        audioBtn.text = if (cam.audioMonitored) "🔊" else "🔇"
+        audioBtn.background = roundBg(if (cam.audioMonitored) "#0E7490" else "#1E293B", 5)
 
         afBtn.text = if (studio.tapFocusArmed) "🎯 AF" else cam.focusMode.label
         afBtn.background = roundBg(if (studio.tapFocusArmed) "#A16207" else "#1E293B", 5)
@@ -271,6 +583,33 @@ class CameraTileView(
 
         soloBtn.text = if (isSolo) "Quad" else "Solo"
         soloBtn.background = roundBg(if (isSolo) "#0284C7" else "#1E293B", 5)
+
+        if (camId == 2) {
+            val spW = dp(if (isSolo) 76 else 58)
+            val spH = dp(if (isSolo) 44 else 34)
+            for (k in listOf("A", "B", "C", "D")) {
+                val p = studio.speakerPresets[k]
+                val btn = speakerButtons[k] ?: continue
+                val lp = btn.layoutParams
+                if (lp.width != spW || lp.height != spH) {
+                    lp.width = spW; lp.height = spH; btn.layoutParams = lp
+                }
+                val isActive = studio.activeSpeakerPreset == k
+                (btn.background as? GradientDrawable)?.setStroke(
+                    dp(2),
+                    Color.parseColor(if (isActive) "#22D3EE" else if (p?.saved == true) "#38BDF8" else "#334155")
+                )
+                val img = speakerThumbs[k]
+                val bmp = p?.loadBitmap()
+                if (img != null && bmp != null) {
+                    img.setImageBitmap(bmp)
+                    img.visibility = View.VISIBLE
+                } else {
+                    img?.visibility = View.GONE
+                }
+                speakerBadges[k]?.background = roundBg(if (isActive) "#0284C7" else "#B0070B12", 4)
+            }
+        }
 
         updateOverlays(cam)
     }

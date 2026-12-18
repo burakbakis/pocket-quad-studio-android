@@ -7,7 +7,11 @@ Bu proje **Samsung Galaxy Tab A (2016) — Android 8.1.0 (API 27, 2 GB RAM)** i�
 - **25p (25 FPS) Varsayılan Açılış:** Başlangıçta otomatik **25p**; kamera dik veya yatay modda ise çözünürlük kodunu (`0x42`, `0x43`, `0x6C`) bozmadan yalnızca FPS bilgisini senkronlar.
 - **720p • 4 Mbps Varsayılan Yayın Profili:** Galaxy Tab A 2016'nın 2 GB RAM ve 1200p/1080p donanım decoder sınırını zorlamadan 2–4 kameralı çoklu kurguda kilitlenmeyi önlemek için varsayılan `720p • 4 Mbps` seçilidir (tekli/çiftli güçlü kurulumlarda `1080p 8M/10M` seçilebilir).
 - **Android 8.1 BLE Düzeltmeleri:** Sıralı GATT yazma kuyruğu (`onCharacteristicWrite`), MTU 247 pazarlığı, CCCD `0x2902` bekleme (`350 ms`) ve `07/45 -> 07/46` kamera onay bekleme.
-- **Tam Kamera & Gimbal Kontrolleri:** 20 Hz UDP Joystick (`Pan/Tilt`), `Reset Angle`, `Flip 180°`, `1x–3x` Zoom, Presetler (`Wide/Podium/Close-Up` + özel kayıt), **ActiveTrack** (video üstünde dokunma + sürükleme), **AutoFocus** (`AF-C` / `AF-S`, `Showcase` / `Lock` / `Priority`, `Tap AF`) ve isteğe bağlı **TAB ISO** MP4 kayıt (`Movies/PocketQuadStudio`).
+- **3 Ekranlı Birleşik Tablet Arayüzü (`Quad` / `Slider` / `Kontrol`):**
+  - **Quad Ekranı (Varsayılan):** Tam ekran 2×2 canlı kamera ızgarası; üst ortada `• REC` & `TAB ISO`, solda **Pil Göstergesi**, sağda **Ses VU Metre** + `PAN / TILT` açı HUD'u, **Cam 2** sol altta bas-tut (≥ 3 sn) thumbnail kaydetmeli **`A / B / C / D`** konuşmacı presetleri, kamera yeniden adlandırma (`Ad`), kulaklıktan canlı ses dinleme (`🔊/🔇`) ve **Solo** modda video üzerinde şeffaf **Floating PTZ Joystick HUD**.
+  - **Slider & Motion Ekranı:** Varsayılan olarak **Cam 4** ile eşli (`sliderSlotId`), S-eğrisi zamanlı **A ↔ B** hareket kontrolü, native Android BLE **Edelkrone SliderONE V2/V3** motor sürücüsü, **Mezopan (F1 ↔ F2)** ve hazır çekim setupları.
+  - **Kamera Kontrol & Setup Studio:** Tekil veya `ALL SYNC` gimbal/zoom/AF/ActiveTrack, Cam 2 `A/B/C/D` listesi ve tam **0x02 Setup Studio** (Çekim Modu, Çözünürlük/FPS, Renk D-Log M/HLG, Manuel Shutter/ISO/EV, Beyaz Ayarı Kelvin, Stereo/Mono, Setup Profilleri).
+- **Tam Kamera & Gimbal Kontrolleri:** Hızlı UDP ACK/Seq/Watchdog kurtarmalı 20 Hz Joystick, `Reset Angle`, `Flip 180°`, `1x–3x` Zoom, RTMP AAC canlı ses dinleme ve isteğe bağlı **TAB ISO** MP4 kayıt (`Movies/PocketQuadStudio`).
 
 ---
 

@@ -1,9 +1,14 @@
 package com.pocketquad.studio.video
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +25,9 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * Minimal pure-Kotlin AMF0 encoder/decoder for RTMP handshake & publish.
@@ -148,12 +156,13 @@ object Amf0 {
 interface RtmpSlotListener {
     fun onStreamState(slotId: Int, active: Boolean, peerIp: String?, width: Int, height: Int)
     fun onRecordingProgress(slotId: Int, bytes: Long, elapsedSec: Int)
+    fun onAudioLevel(slotId: Int, level: Double, peak: Double, db: Double)
     fun onRtmpLog(slotId: Int, message: String)
 }
 
 /**
  * Embedded pure-Kotlin RTMP TCP Server (1935..1938) + hardware MediaCodec H.264 decoder
- * + optional MediaMuxer MP4 recording for Android 8.1.0+.
+ * + live AAC audio VU meter & multi-slot AudioTrack monitoring + MP4 recording for Android 8.1.0+.
  */
 class RtmpIngestManager(private val context: Context, private val basePort: Int = 1935) {
     var listener: RtmpSlotListener? = null
@@ -172,6 +181,10 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
 
     fun attachSurface(slotId: Int, surface: Surface?) {
         ensureListener(slotId).attachSurface(surface)
+    }
+
+    fun setAudioMonitored(slotId: Int, monitored: Boolean) {
+        slots[slotId]?.setAudioMonitored(monitored)
     }
 
     fun startLocalRecording(slotId: Int, cameraName: String, completion: (File?) -> Unit) {
@@ -211,6 +224,16 @@ class RtmpSlotServer(
     private var streamActive = false
     private var peerIp: String? = null
     private var waitingKeyframeAfterReset = true
+
+    // Live AAC audio decoder + VU + AudioTrack monitor
+    @Volatile private var audioMonitored = false
+    private val audioLock = Any()
+    private var audioCodec: MediaCodec? = null
+    private var audioTrack: AudioTrack? = null
+    private var audioSampleRate = 48000
+    private var audioChannelCount = 2
+    private var audioPeakHold = 0.0
+    private var lastVuPostMs = 0L
 
     // MediaMuxer MP4 recording
     private val muxLock = Any()
@@ -262,6 +285,20 @@ class RtmpSlotServer(
         try { activeClient?.close() } catch (_: Throwable) {}
         try { serverSock?.close() } catch (_: Throwable) {}
         releaseCodec()
+        releaseAudioDecoder()
+    }
+
+    fun setAudioMonitored(enabled: Boolean) {
+        audioMonitored = enabled
+        if (!enabled) {
+            synchronized(audioLock) {
+                try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Throwable) {}
+            }
+        } else {
+            synchronized(audioLock) {
+                try { audioTrack?.play() } catch (_: Throwable) {}
+            }
+        }
     }
 
     @Synchronized
@@ -430,12 +467,14 @@ class RtmpSlotServer(
                             handleCommand(cmdBytes, st.msgStreamId, out)
                         }
                         9 -> handleVideoTag(payload, st.timestamp)
+                        8 -> handleAudioTag(payload, st.timestamp)
                     }
                 }
             }
         } catch (_: Throwable) {
         } finally {
             try { sock.close() } catch (_: Throwable) {}
+            releaseAudioDecoder()
             if (streamActive) {
                 streamActive = false
                 main.post { listenerProvider()?.onStreamState(slotId, false, peerIp, videoWidth, videoHeight) }
@@ -538,6 +577,151 @@ class RtmpSlotServer(
 
             feedDecoder(annexB, ptsUs, isKey, sps, pps)
             writeMuxerSample(annexB, ptsUs, isKey)
+        }
+    }
+
+    private fun handleAudioTag(payload: ByteArray, tsMs: Long) {
+        if (payload.size < 2) return
+        val soundFormat = (payload[0].toInt() ushr 4) and 0x0F
+        if (soundFormat != 10) return // AAC only
+        val aacType = payload[1].toInt() and 0xFF
+        if (aacType == 0) {
+            val asc = payload.copyOfRange(2, payload.size)
+            configureAudioDecoder(asc)
+        } else if (aacType == 1 && payload.size > 2) {
+            val frame = payload.copyOfRange(2, payload.size)
+            decodeAudioFrame(frame, tsMs * 1000L)
+        }
+    }
+
+    private fun configureAudioDecoder(asc: ByteArray) {
+        if (asc.size < 2) return
+        val srRates = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+        val srIdx = ((asc[0].toInt() and 0x07) shl 1) or ((asc[1].toInt() ushr 7) and 0x01)
+        val sr = if (srIdx in srRates.indices) srRates[srIdx] else 48000
+        val ch = ((asc[1].toInt() ushr 3) and 0x0F).coerceIn(1, 2)
+
+        synchronized(audioLock) {
+            releaseAudioDecoderLocked()
+            audioSampleRate = sr
+            audioChannelCount = ch
+            try {
+                val fmt = MediaFormat.createAudioFormat("audio/mp4a-latm", sr, ch)
+                fmt.setInteger(MediaFormat.KEY_IS_ADTS, 0)
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+                val mc = MediaCodec.createDecoderByType("audio/mp4a-latm")
+                mc.configure(fmt, null, null, 0)
+                mc.start()
+                audioCodec = mc
+
+                val chMask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+                val minBuf = maxOf(4096, AudioTrack.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT))
+                val at = if (Build.VERSION.SDK_INT >= 23) {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sr)
+                                .setChannelMask(chMask)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minBuf * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                } else {
+                    @Suppress("DEPRECATION")
+                    AudioTrack(AudioManager.STREAM_MUSIC, sr, chMask, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2, AudioTrack.MODE_STREAM)
+                }
+                if (audioMonitored) at.play()
+                audioTrack = at
+            } catch (e: Throwable) {
+                emitLog("AAC decoder acilamadi: ${e.message}")
+                releaseAudioDecoderLocked()
+            }
+        }
+    }
+
+    private fun releaseAudioDecoder() {
+        synchronized(audioLock) { releaseAudioDecoderLocked() }
+    }
+
+    private fun releaseAudioDecoderLocked() {
+        try { audioCodec?.stop() } catch (_: Throwable) {}
+        try { audioCodec?.release() } catch (_: Throwable) {}
+        audioCodec = null
+        try { audioTrack?.stop() } catch (_: Throwable) {}
+        try { audioTrack?.release() } catch (_: Throwable) {}
+        audioTrack = null
+    }
+
+    private fun decodeAudioFrame(aac: ByteArray, ptsUs: Long) {
+        val pcmChunk: ByteArray?
+        synchronized(audioLock) {
+            val mc = audioCodec ?: return
+            try {
+                val inIdx = mc.dequeueInputBuffer(2000L)
+                if (inIdx >= 0) {
+                    val ib = mc.getInputBuffer(inIdx)
+                    if (ib != null) {
+                        ib.clear()
+                        ib.put(aac)
+                        mc.queueInputBuffer(inIdx, 0, aac.size, maxOf(0L, ptsUs), 0)
+                    }
+                }
+                val info = MediaCodec.BufferInfo()
+                var captured: ByteArray? = null
+                while (true) {
+                    val outIdx = mc.dequeueOutputBuffer(info, 0L)
+                    if (outIdx >= 0) {
+                        val ob = mc.getOutputBuffer(outIdx)
+                        if (ob != null && info.size > 0) {
+                            val bytes = ByteArray(info.size)
+                            ob.position(info.offset)
+                            ob.get(bytes)
+                            if (audioMonitored) {
+                                audioTrack?.let { at ->
+                                    if (at.playState != AudioTrack.PLAYSTATE_PLAYING) at.play()
+                                    at.write(bytes, 0, bytes.size, AudioTrack.WRITE_NON_BLOCKING)
+                                }
+                            }
+                            captured = bytes
+                        }
+                        mc.releaseOutputBuffer(outIdx, false)
+                    } else {
+                        break
+                    }
+                }
+                pcmChunk = captured
+            } catch (_: Throwable) {
+                releaseAudioDecoderLocked()
+                return
+            }
+        }
+        if (pcmChunk != null && pcmChunk.size >= 4) {
+            val now = System.currentTimeMillis()
+            if (now - lastVuPostMs >= 80L) {
+                lastVuPostMs = now
+                var sumSq = 0.0
+                val nSamples = pcmChunk.size / 2
+                var i = 0
+                while (i + 1 < pcmChunk.size) {
+                    val s = ((pcmChunk[i + 1].toInt() shl 8) or (pcmChunk[i].toInt() and 0xFF)).toShort().toDouble() / 32768.0
+                    sumSq += s * s
+                    i += 2
+                }
+                val rms = sqrt(sumSq / max(1, nSamples))
+                val db = if (rms > 1e-4) (20.0 * log10(rms)).coerceIn(-60.0, 0.0) else -60.0
+                val level = ((db + 54.0) / 54.0).coerceIn(0.0, 1.0)
+                audioPeakHold = maxOf(level, audioPeakHold * 0.88)
+                val pk = audioPeakHold
+                main.post { listenerProvider()?.onAudioLevel(slotId, level, pk, db) }
+            }
         }
     }
 

@@ -56,6 +56,17 @@ class H264SurfaceView(context: Context) : TextureView(context), TextureView.Surf
         setTransform(m)
     }
 
+    fun currentSurface(): Surface? = surface
+
+    fun captureThumbnailBitmap(w: Int = 144, h: Int = 84): android.graphics.Bitmap? {
+        return try {
+            if (!isAvailable) return null
+            getBitmap(w, h)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
         surface?.release()
         val s = Surface(st)
