@@ -2,11 +2,16 @@ package com.pocketquad.studio.ui
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.os.Build
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -17,7 +22,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import com.pocketquad.studio.R
 import com.pocketquad.studio.studio.CameraStudioModel
+import com.pocketquad.studio.studio.CrashReporter
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -139,6 +147,48 @@ fun showRenameCameraDialog(context: Context, studio: CameraStudioModel, camId: I
         }
         .setNegativeButton("Iptal", null)
         .show()
+}
+
+fun requestPinHomeShortcut(context: Context, manual: Boolean) {
+    CrashReporter.crumb("Shortcut pin request (manual=$manual)")
+    try {
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val sm = context.getSystemService(ShortcutManager::class.java)
+            if (sm != null && sm.isRequestPinShortcutSupported) {
+                val info = ShortcutInfo.Builder(context, "pocket_quad_home_v1")
+                    .setShortLabel("Pocket Quad")
+                    .setLongLabel("Pocket Quad Studio")
+                    .setIcon(Icon.createWithResource(context, R.drawable.ic_launcher_shortcut))
+                    .setIntent(launchIntent)
+                    .build()
+                val ok = sm.requestPinShortcut(info, null)
+                if (manual && !ok) {
+                    Toast.makeText(context, "Baslatici kisayol eklemeyi desteklemiyor; Uygulamalar menusunden tasiyabilirsiniz.", Toast.LENGTH_LONG).show()
+                }
+                return
+            }
+        }
+        @Suppress("DEPRECATION")
+        val legacy = Intent("com.android.launcher.action.INSTALL_SHORTCUT").apply {
+            putExtra(Intent.EXTRA_SHORTCUT_INTENT, launchIntent)
+            putExtra(Intent.EXTRA_SHORTCUT_NAME, "Pocket Quad")
+            putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE, Intent.ShortcutIconResource.fromContext(context, R.drawable.ic_launcher_shortcut))
+            putExtra("duplicate", false)
+        }
+        context.sendBroadcast(legacy)
+        if (manual) {
+            Toast.makeText(context, "Ana ekran kisayolu istendi.", Toast.LENGTH_SHORT).show()
+        }
+    } catch (e: Throwable) {
+        if (manual) {
+            Toast.makeText(context, "Kisayol eklenemedi: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
 }
 
 /**

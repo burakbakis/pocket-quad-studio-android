@@ -290,20 +290,27 @@ class RtmpSlotServer(
 
     fun setAudioMonitored(enabled: Boolean) {
         audioMonitored = enabled
-        if (!enabled) {
-            synchronized(audioLock) {
-                try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Throwable) {}
-            }
-        } else {
-            synchronized(audioLock) {
-                try { audioTrack?.play() } catch (_: Throwable) {}
-            }
+        synchronized(audioLock) {
+            val at = audioTrack ?: return
+            if (at.state != AudioTrack.STATE_INITIALIZED) return
+            try {
+                if (!enabled) { at.pause(); at.flush() } else { at.play() }
+            } catch (_: Throwable) {}
         }
     }
 
     @Synchronized
     fun attachSurface(newSurface: Surface?) {
+        if (surface === newSurface) return
         surface = newSurface
+        val existingCodec = codec
+        if (newSurface != null && existingCodec != null && Build.VERSION.SDK_INT >= 23) {
+            try {
+                existingCodec.setOutputSurface(newSurface)
+                return
+            } catch (_: Throwable) {
+            }
+        }
         releaseCodec()
         if (newSurface != null && spsAnnexB != null && ppsAnnexB != null) {
             configureCodec(spsAnnexB!!, ppsAnnexB!!)
@@ -686,8 +693,10 @@ class RtmpSlotServer(
                             ob.get(bytes)
                             if (audioMonitored) {
                                 audioTrack?.let { at ->
-                                    if (at.playState != AudioTrack.PLAYSTATE_PLAYING) at.play()
-                                    at.write(bytes, 0, bytes.size, AudioTrack.WRITE_NON_BLOCKING)
+                                    if (at.state == AudioTrack.STATE_INITIALIZED) {
+                                        if (at.playState != AudioTrack.PLAYSTATE_PLAYING) at.play()
+                                        at.write(bytes, 0, bytes.size, AudioTrack.WRITE_NON_BLOCKING)
+                                    }
                                 }
                             }
                             captured = bytes

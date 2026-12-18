@@ -187,7 +187,15 @@ class DjiBleProvisioner(private val context: Context) {
         try {
             scanner.startScan(filters, settings, cb)
         } catch (_: Throwable) {
-            scanner.startScan(cb)
+            try {
+                scanner.startScan(cb)
+            } catch (_: Throwable) {
+                isScanning = false
+                scanCallback = null
+                onScanStateChanged?.invoke()
+                completion(emptyList())
+                return
+            }
         }
 
         val r = Runnable { stopScan() }

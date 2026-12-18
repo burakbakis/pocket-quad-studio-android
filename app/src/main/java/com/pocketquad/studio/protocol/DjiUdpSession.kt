@@ -151,11 +151,23 @@ class DjiUdpSession(
         }
     }
 
+    private fun runIo(block: () -> Unit) {
+        if (closed || ioExec.isShutdown) return
+        try {
+            ioExec.execute {
+                if (!closed) {
+                    try { block() } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun connect() {
-        ioExec.execute {
-            if (closed) return@execute
+        runIo {
+            if (closed) return@runIo
             tcpPoke()
-            if (closed) return@execute
+            if (closed) return@runIo
 
             try {
                 destAddr = InetAddress.getByName(ip)
@@ -165,7 +177,7 @@ class DjiUdpSession(
             } catch (err: Throwable) {
                 log("UDP acilamadi: ${err.message}")
                 close()
-                return@execute
+                return@runIo
             }
 
             rxThread = Thread({ receiveLoop() }, "dji-udp-rx-$slotId").apply {
@@ -185,12 +197,12 @@ class DjiUdpSession(
             if (!handshakeReplySeen || closed) {
                 log("UDP/9004 handshake basarisiz")
                 close()
-                return@execute
+                return@runIo
             }
             log("UDP/9004 handshake OK")
 
             for (i in 0 until 5) {
-                if (closed) return@execute
+                if (closed) return@runIo
                 Thread.sleep(320)
                 sendAck()
             }
@@ -204,14 +216,14 @@ class DjiUdpSession(
             sendDumlDirect(0x03, 0xDA, GIMBAL_INIT, 0x03, 0, 2); Thread.sleep(350); sendAck()
 
             for (attempt in 0 until 3) {
-                if (closed) return@execute
+                if (closed) return@runIo
                 sendDumlDirect(0x04, 0x50, GIMBAL_HEARTBEAT, 0x04, 0, 2)
                 Thread.sleep(450)
                 sendAck()
                 if (lastHeartbeatReplyAtMs > 0L) break
             }
 
-            if (closed) return@execute
+            if (closed) return@runIo
             ready = true
             lastHeartbeatReplyAtMs = System.currentTimeMillis()
             lagHighSinceMs = 0L
@@ -273,7 +285,7 @@ class DjiUdpSession(
         joyPan = panNorm.coerceIn(-1.0, 1.0)
         joyTilt = tiltNorm.coerceIn(-1.0, 1.0)
         if (ready && abs(joyPan) <= 0.002 && abs(joyTilt) <= 0.002) {
-            ioExec.execute {
+            runIo {
                 sendJoystickValues(0.0, 0.0)
                 joyNeedsNeutral = false
             }
@@ -281,7 +293,7 @@ class DjiUdpSession(
     }
 
     fun recenter() {
-        ioExec.execute {
+        runIo {
             presetTarget = null
             joyPan = 0.0
             joyTilt = 0.0
@@ -292,7 +304,7 @@ class DjiUdpSession(
     }
 
     fun flip180() {
-        ioExec.execute {
+        runIo {
             presetTarget = null
             joyPan = 0.0
             joyTilt = 0.0
@@ -312,14 +324,14 @@ class DjiUdpSession(
     }
 
     fun setRecording(start: Boolean) {
-        ioExec.execute {
+        runIo {
             sendDuml(0x02, 0x02, byteArrayOf(if (start) 0x01 else 0x00), 0x01, 0, 2, if (start) "Camera REC START" else "Camera REC STOP")
         }
     }
 
     fun setFrameRate(fps: Int) {
         val code = SetupCodec.FPS_MAP[fps] ?: 0x02
-        ioExec.execute {
+        runIo {
             val res = latestVideoResCode ?: if (latestOrientation == DumlCodec.CameraOrientation.PORTRAIT) 0x42 else 0x0A
             sendDuml(0x02, 0x18, byteArrayOf(res.toByte(), code.toByte(), 0x00, 0x00, 0x00), 0x01, 0, 2, "Set FPS -> ${fps}p")
         }
@@ -329,7 +341,7 @@ class DjiUdpSession(
         val z = targetZoom.coerceIn(1.0, 4.0)
         val pos = (z * 217.0).roundToInt()
         val delta = z - prevZoom
-        ioExec.execute {
+        runIo {
             pendingRelativeZoom = if (abs(delta) >= 0.05) {
                 (if (delta > 0) 0x01 else 0x00) to (abs(delta) * 550).roundToInt()
             } else null
@@ -344,7 +356,7 @@ class DjiUdpSession(
     fun setZoomSmooth(targetZoom: Double) {
         val z = targetZoom.coerceIn(1.0, 3.0)
         val pos = (z * 217.0).roundToInt().coerceIn(217, 651)
-        ioExec.execute {
+        runIo {
             pendingRelativeZoom = null
             sendDuml(0x02, 0xB8, byteArrayOf(0x0A, 0x4E, (pos and 0xFF).toByte(), ((pos ushr 8) and 0xFF).toByte()), 0x01, 0, 0)
         }
@@ -352,59 +364,59 @@ class DjiUdpSession(
 
     // MARK: - Setup Studio (0x02) Commands
 
-    fun setShootingMode(modeKey: String) = ioExec.execute {
+    fun setShootingMode(modeKey: String) = runIo {
         sendDuml(0x02, 0xE1, SetupCodec.buildShootingModePayload(modeKey), 0x01, 0, 2, "Mode -> $modeKey")
     }
 
-    fun setVideoFormat(resKey: String, fps: Int) = ioExec.execute {
+    fun setVideoFormat(resKey: String, fps: Int) = runIo {
         sendDuml(0x02, 0x18, SetupCodec.buildVideoFormatPayload(resKey, fps), 0x01, 0, 2, "Format -> $resKey @ ${fps}p")
     }
 
-    fun setExposureMode(mode: String) = ioExec.execute {
+    fun setExposureMode(mode: String) = runIo {
         sendDuml(0x02, 0x1E, SetupCodec.buildExposureModePayload(mode), 0x01, 0, 2, "Exposure -> $mode")
     }
 
-    fun setManualShutter(denom: Int) = ioExec.execute {
+    fun setManualShutter(denom: Int) = runIo {
         sendDuml(0x02, 0x28, SetupCodec.buildManualShutterPayload(denom), 0x01, 0, 2, "Shutter -> 1/$denom")
     }
 
-    fun setManualIso(isoKey: String) = ioExec.execute {
+    fun setManualIso(isoKey: String) = runIo {
         sendDuml(0x02, 0x2A, SetupCodec.buildManualIsoPayload(isoKey), 0x01, 0, 2, "ISO -> $isoKey")
     }
 
-    fun setIsoMax(maxIso: Int) = ioExec.execute {
+    fun setIsoMax(maxIso: Int) = runIo {
         sendDuml(0x02, 0x8E, SetupCodec.buildIsoMaxPayload(maxIso), 0x01, 0, 2, "ISO Max -> $maxIso")
     }
 
-    fun setEvComp(evLabel: String) = ioExec.execute {
+    fun setEvComp(evLabel: String) = runIo {
         sendDuml(0x02, 0x2E, SetupCodec.buildEvCompPayload(evLabel), 0x01, 0, 2, "EV -> $evLabel")
     }
 
-    fun setWhiteBalance(mode: String, kelvin: Int) = ioExec.execute {
+    fun setWhiteBalance(mode: String, kelvin: Int) = runIo {
         val label = if (mode == "custom") "WB -> ${kelvin}K" else "WB -> Auto"
         sendDuml(0x02, 0x2C, SetupCodec.buildWhiteBalancePayload(mode, kelvin), 0x01, 0, 2, label)
     }
 
-    fun setColorProfile(profileKey: String) = ioExec.execute {
+    fun setColorProfile(profileKey: String) = runIo {
         sendDuml(0x02, 0x42, SetupCodec.buildColorProfilePayload(profileKey), 0x01, 0, 2, "Color -> $profileKey")
     }
 
-    fun setAudioChannel(channel: String) = ioExec.execute {
+    fun setAudioChannel(channel: String) = runIo {
         sendDuml(0x02, 0x8E, SetupCodec.buildAudioChannelPayload(channel), 0x01, 0, 2, "Audio -> $channel")
     }
 
-    fun refreshTelemetry() = ioExec.execute {
+    fun refreshTelemetry() = runIo {
         subscribeCameraTelemetry()
     }
 
     fun setActiveTrack(enabled: Boolean, box: DumlCodec.TrackingBox? = null) {
-        ioExec.execute {
+        runIo {
             if (!enabled) {
                 stopTrackPolling()
                 trackClearedAtMs = System.currentTimeMillis()
                 trackingActive = false
                 sendDuml(0x02, 0xA6, DumlCodec.buildClearTrackingBoxPayload(), 0x01, 0, 2, "ActiveTrack CLEAR")
-                return@execute
+                return@runIo
             }
             presetTarget = null
             trackClearedAtMs = 0L
@@ -423,19 +435,19 @@ class DjiUdpSession(
     }
 
     fun setFocusMode(mode: DumlCodec.FocusMode) {
-        ioExec.execute {
+        runIo {
             sendDuml(0x02, 0x24, DumlCodec.buildFocusModePayload(mode), 0x01, 0, 2, "Focus -> ${mode.label}")
         }
     }
 
     fun setFocusTrackMode(trackMode: DumlCodec.FocusTrackMode) {
-        ioExec.execute {
+        runIo {
             sendDuml(0x02, 0x8E, DumlCodec.buildFocusTrackSetPayload(trackMode), 0x01, 0, 2, "AF Track -> ${trackMode.label}")
         }
     }
 
     fun tapFocus(x: Double, y: Double) {
-        ioExec.execute {
+        runIo {
             if (trackingActive) {
                 stopTrackPolling()
                 trackClearedAtMs = System.currentTimeMillis()
@@ -443,16 +455,16 @@ class DjiUdpSession(
                 sendDuml(0x02, 0xA6, DumlCodec.buildClearTrackingBoxPayload(), 0x01, 0, 2)
                 Thread.sleep(30)
             }
-            if (closed) return@execute
+            if (closed) return@runIo
             sendDuml(0x02, 0x22, DumlCodec.buildTapFocusPreparePayload(), 0x01, 0, 2)
             Thread.sleep(20)
-            if (closed) return@execute
+            if (closed) return@runIo
             sendDuml(0x02, 0x30, DumlCodec.buildTapFocusPointPayload(x, y), 0x01, 0, 2, "Tap Focus (${(x * 100).roundToInt()}%, ${(y * 100).roundToInt()}%)")
             Thread.sleep(35)
-            if (closed) return@execute
+            if (closed) return@runIo
             sendDuml(0x02, 0x68, DumlCodec.buildTapFocusLiveHintPayload(), 0x01, 0, 2)
             Thread.sleep(25)
-            if (closed) return@execute
+            if (closed) return@runIo
             sendDuml(0x02, 0x32, DumlCodec.buildTapFocusCommitPayload(x, y), 0x01, 0, 2)
         }
     }
@@ -809,7 +821,7 @@ class DjiUdpSession(
             val rel = pendingRelativeZoom
             pendingRelativeZoom = null
             if (code != 0 && rel != null) {
-                ioExec.execute {
+                runIo {
                     sendDuml(0x02, 0xB8, byteArrayOf(0x01, 0x4A, rel.first.toByte(), 0x00), 0x01, 0, 2)
                     Thread.sleep(rel.second.coerceIn(120, 2000).toLong())
                     if (!closed) {

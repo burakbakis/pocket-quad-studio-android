@@ -169,6 +169,12 @@ class CameraTileView(
     private var holdStartedAtMs = 0L
     private var holdAnimRunnable: Runnable? = null
 
+    private val cachedThumbStamps = mutableMapOf<String, String>()
+    private val cachedThumbBitmaps = mutableMapOf<String, Bitmap>()
+    private var lastMiddleBottomMargin = -1
+    private var lastSpeakerW = -1
+    private var lastSpeakerH = -1
+
     private val bgDrawable = GradientDrawable().apply {
         setColor(Color.parseColor("#060A12"))
         cornerRadius = dp(8).toFloat()
@@ -561,10 +567,14 @@ class CameraTileView(
         refreshVu()
         angleHud.text = String.format("PAN %+.0f° TILT %+.0f°", cam.pan, cam.tilt)
 
-        // Avoid shifting middleRightCol over Solo HUD
-        val mrLp = middleRightCol.layoutParams as LayoutParams
-        mrLp.bottomMargin = dp(if (camId == 2 && isSolo) 62 else 48)
-        middleRightCol.layoutParams = mrLp
+        // Avoid shifting middleRightCol over Solo HUD (only relayout when changed)
+        val targetBottom = dp(if (camId == 2 && isSolo) 62 else 48)
+        if (targetBottom != lastMiddleBottomMargin) {
+            lastMiddleBottomMargin = targetBottom
+            val mrLp = middleRightCol.layoutParams as LayoutParams
+            mrLp.bottomMargin = targetBottom
+            middleRightCol.layoutParams = mrLp
+        }
 
         recBtn.text = if (cam.recording) "■ STOP" else "• REC"
         recBtn.background = roundBg(if (cam.recording) "#DC2626" else "#1E293B", 5)
@@ -587,12 +597,17 @@ class CameraTileView(
         if (camId == 2) {
             val spW = dp(if (isSolo) 76 else 58)
             val spH = dp(if (isSolo) 44 else 34)
+            val resizeBtns = (spW != lastSpeakerW || spH != lastSpeakerH)
+            lastSpeakerW = spW
+            lastSpeakerH = spH
             for (k in listOf("A", "B", "C", "D")) {
                 val p = studio.speakerPresets[k]
                 val btn = speakerButtons[k] ?: continue
-                val lp = btn.layoutParams
-                if (lp.width != spW || lp.height != spH) {
-                    lp.width = spW; lp.height = spH; btn.layoutParams = lp
+                if (resizeBtns) {
+                    val lp = btn.layoutParams
+                    if (lp.width != spW || lp.height != spH) {
+                        lp.width = spW; lp.height = spH; btn.layoutParams = lp
+                    }
                 }
                 val isActive = studio.activeSpeakerPreset == k
                 (btn.background as? GradientDrawable)?.setStroke(
@@ -600,12 +615,24 @@ class CameraTileView(
                     Color.parseColor(if (isActive) "#22D3EE" else if (p?.saved == true) "#38BDF8" else "#334155")
                 )
                 val img = speakerThumbs[k]
-                val bmp = p?.loadBitmap()
-                if (img != null && bmp != null) {
-                    img.setImageBitmap(bmp)
-                    img.visibility = View.VISIBLE
-                } else {
-                    img?.visibility = View.GONE
+                if (img != null) {
+                    val path = p?.thumbnailPath
+                    val stamp = if (path != null) "$path@${java.io.File(path).lastModified()}" else ""
+                    if (stamp != cachedThumbStamps[k]) {
+                        cachedThumbStamps[k] = stamp
+                        val bmp = p?.loadBitmap()
+                        if (bmp != null) {
+                            cachedThumbBitmaps[k] = bmp
+                            img.setImageBitmap(bmp)
+                            img.visibility = View.VISIBLE
+                        } else {
+                            cachedThumbBitmaps.remove(k)
+                            img.setImageDrawable(null)
+                            img.visibility = View.GONE
+                        }
+                    } else if (cachedThumbBitmaps[k] != null && img.visibility != View.VISIBLE) {
+                        img.visibility = View.VISIBLE
+                    }
                 }
                 speakerBadges[k]?.background = roundBg(if (isActive) "#0284C7" else "#B0070B12", 4)
             }

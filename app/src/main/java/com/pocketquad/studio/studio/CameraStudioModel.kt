@@ -112,7 +112,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     val setupProfiles: MutableList<SetupProfile> =
         (configStore.builtinSetupProfiles() + configStore.loadSavedSetupProfiles()).toMutableList()
 
-    val dumlLog = mutableListOf<DumlLogEntry>()
+    val dumlLog: MutableList<DumlLogEntry> = java.util.concurrent.CopyOnWriteArrayList()
+
+    private var lastHostIpCheckMs = 0L
 
     var onStateChanged: (() -> Unit)? = null
     var onVuUpdated: ((Int) -> Unit)? = null
@@ -255,7 +257,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         udpSessions.clear()
     }
 
-    fun refreshHostIp() {
+    fun refreshHostIp(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && hostIp.contains(".") && (now - lastHostIpCheckMs) < 3000L) return
+        lastHostIpCheckMs = now
         hostIp = NetworkInterfaceHelper.localWiFiIPv4(context) ?: "Wi-Fi IP Yok"
     }
 
@@ -271,9 +276,13 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun log(slotId: Int?, transport: String, label: String, hex: String = "") {
-        dumlLog.add(0, DumlLogEntry(slotId = slotId, transport = transport, label = label, hex = hex))
-        if (dumlLog.size > 60) dumlLog.subList(60, dumlLog.size).clear()
-        onLogUpdated?.invoke()
+        main.post {
+            dumlLog.add(0, DumlLogEntry(slotId = slotId, transport = transport, label = label, hex = hex))
+            if (dumlLog.size > 60) {
+                while (dumlLog.size > 60) dumlLog.removeAt(dumlLog.size - 1)
+            }
+            onLogUpdated?.invoke()
+        }
     }
 
     fun attachSurface(slotId: Int, surface: Surface?) {
@@ -357,6 +366,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun disconnectCamera(slotId: Int) {
+        CrashReporter.crumb("disconnectCamera($slotId)")
         udpSessions.remove(slotId)?.close()
         rtmp.stopLocalRecording(slotId, null)
         rtmp.setAudioMonitored(slotId, false)
@@ -496,6 +506,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun setSpeakerPreset(slotKey: String) {
+        CrashReporter.crumb("setSpeakerPreset($slotKey)")
         val key = if (slotKey.uppercase() in listOf("A", "B", "C", "D")) slotKey.uppercase() else "A"
         val cam2 = camera(2) ?: return
         val liveBmp = onCaptureBitmapRequest?.invoke(2) ?: renderFallbackSnapshot(cam2)
@@ -516,6 +527,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun recallSpeakerPreset(slotKey: String) {
+        CrashReporter.crumb("recallSpeakerPreset($slotKey)")
         val key = slotKey.uppercase()
         val preset = speakerPresets[key] ?: return
         val cam2 = camera(2) ?: return
@@ -587,6 +599,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun toggleRecord(cameraId: Int, force: Boolean? = null) {
+        CrashReporter.crumb("toggleRecord($cameraId, $force)")
         val c = camera(cameraId) ?: return
         if (!c.online) return
         val next = force ?: !c.recording
@@ -603,6 +616,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun toggleTabletRecord(cameraId: Int) {
+        CrashReporter.crumb("toggleTabletRecord($cameraId)")
         val c = camera(cameraId) ?: return
         if (!c.online) return
         if (!c.tabletRecording) {
@@ -852,6 +866,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun startMotion() {
+        CrashReporter.crumb("startMotion(slot=$sliderSlotId)")
         val c = camera(sliderSlotId)
         val hasCam = c != null && c.online
         val hasSlider = sliderBle.state.connected && sliderBle.state.syncWithMotion

@@ -242,6 +242,9 @@ class DumlInspectorDialog(
         val dlg = AlertDialog.Builder(context)
             .setTitle("DUML Protokol Izleyici")
             .setView(list)
+            .setPositiveButton("Cokme Logu") { _, _ ->
+                com.pocketquad.studio.studio.CrashReporter.showDialog(context)
+            }
             .setNeutralButton("Temizle") { _, _ ->
                 studio.dumlLog.clear()
                 reload()

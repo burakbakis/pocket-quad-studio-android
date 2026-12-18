@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -21,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.pocketquad.studio.studio.CameraStudioModel
+import com.pocketquad.studio.studio.CrashReporter
 import kotlin.math.abs
 
 /**
@@ -58,7 +61,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sliderMotionView: SliderMotionView
     private lateinit var cameraControlView: CameraControlView
 
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var refreshScheduled = false
+    private var lastRefreshAtMs = 0L
+    private val refreshRunnable = Runnable {
+        refreshScheduled = false
+        lastRefreshAtMs = System.currentTimeMillis()
+        refreshAll()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashReporter.install(applicationContext)
+        CrashReporter.crumb("MainActivity.onCreate")
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -91,7 +105,7 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        studio.onStateChanged = { runOnUiThread { refreshAll() } }
+        studio.onStateChanged = { scheduleRefresh() }
         studio.onVuUpdated = { slotId ->
             runOnUiThread {
                 if (activeScreen == 0 && slotId in 1..tileViews.size) {
@@ -109,9 +123,43 @@ class MainActivity : AppCompatActivity() {
         }
 
         switchScreen(0)
+
+        // Show previous crash report immediately if the app crashed last time
+        CrashReporter.consumeUnseenCrash(this)?.let { crashText ->
+            uiHandler.post {
+                CrashReporter.showDialog(this, "Onceki Oturumda Cokme Tespit Edildi", crashText)
+            }
+        }
+
+        // One-time prompt to pin Pocket Quad icon onto the tablet Home Screen
+        val prefs = getSharedPreferences("pqs_prefs", MODE_PRIVATE)
+        if (!prefs.getBoolean("home_shortcut_prompted", false)) {
+            prefs.edit().putBoolean("home_shortcut_prompted", true).apply()
+            uiHandler.postDelayed({ requestPinHomeShortcut(this, manual = false) }, 900L)
+        }
+    }
+
+    private fun scheduleRefresh(immediate: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            uiHandler.post { scheduleRefresh(immediate) }
+            return
+        }
+        if (immediate) {
+            uiHandler.removeCallbacks(refreshRunnable)
+            refreshScheduled = false
+            lastRefreshAtMs = System.currentTimeMillis()
+            refreshAll()
+            return
+        }
+        if (refreshScheduled) return
+        val elapsed = System.currentTimeMillis() - lastRefreshAtMs
+        val delay = if (elapsed >= 90L) 0L else (90L - elapsed)
+        refreshScheduled = true
+        uiHandler.postDelayed(refreshRunnable, delay)
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(refreshRunnable)
         super.onDestroy()
         studio.release()
     }
@@ -193,10 +241,13 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { DumlInspectorDialog(this@MainActivity, studio).show() }
         }
         recAllBtn = makeUiButton("REC ALL", "#3B0D16", "#7F1D1D", "#FCA5A5", 11f, 10, 5).apply {
-            setOnClickListener { studio.toggleRecordAll() }
+            setOnClickListener { CrashReporter.crumb("Tap REC ALL"); studio.toggleRecordAll() }
         }
         demoBtn = makeUiButton("Demo", "#1E1B4B", "#4F46E5", "#C7D2FE", 11f, 10, 5).apply {
-            setOnClickListener { studio.toggleDemoMode() }
+            setOnClickListener { CrashReporter.crumb("Tap Demo"); studio.toggleDemoMode() }
+        }
+        val shortcutBtn = makeUiButton("+Kisayol", "#0F172A", "#334155", "#7DD3FC", 10.5f, 9, 5).apply {
+            setOnClickListener { requestPinHomeShortcut(this@MainActivity, manual = true) }
         }
 
         rightStrip.addView(tabQuadBtn)
@@ -208,6 +259,7 @@ class MainActivity : AppCompatActivity() {
         rightStrip.addView(dumlBtn, topMarginStart(4))
         rightStrip.addView(recAllBtn, topMarginStart(4))
         rightStrip.addView(demoBtn, topMarginStart(4))
+        rightStrip.addView(shortcutBtn, topMarginStart(4))
 
         scrollActions.addView(rightStrip)
         barWrap.addView(scrollActions)
@@ -355,6 +407,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchScreen(screenIdx: Int) {
+        CrashReporter.crumb("SwitchScreen -> $screenIdx")
         activeScreen = screenIdx
         quadContainer.visibility = if (screenIdx == 0) View.VISIBLE else View.GONE
         sliderMotionView.visibility = if (screenIdx == 1) View.VISIBLE else View.GONE
@@ -365,7 +418,7 @@ class MainActivity : AppCompatActivity() {
             1 -> sliderMotionView.reattachSurface()
             2 -> cameraControlView.reattachSurface()
         }
-        refreshAll()
+        scheduleRefresh(immediate = true)
     }
 
     private fun refreshAll() {

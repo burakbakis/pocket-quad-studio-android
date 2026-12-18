@@ -713,12 +713,17 @@ class SliderMotionView(
     fun refresh() {
         suppressUi = true
         try {
-            // Update slot names
+            // Update slot names only when changed (avoid Spinner relayout churn)
+            var labelsChanged = false
             for (i in 1..4) {
                 val c = studio.camera(i)
-                slotLabels[i - 1] = "${c?.name ?: "Cam $i"} (#$i)"
+                val nextLabel = "${c?.name ?: "Cam $i"} (#$i)"
+                if (slotLabels[i - 1] != nextLabel) {
+                    slotLabels[i - 1] = nextLabel
+                    labelsChanged = true
+                }
             }
-            slotAdapter.notifyDataSetChanged()
+            if (labelsChanged) slotAdapter.notifyDataSetChanged()
             if (slotSpinner.selectedItemPosition != studio.sliderSlotId - 1) {
                 slotSpinner.setSelection(studio.sliderSlotId - 1, false)
             }

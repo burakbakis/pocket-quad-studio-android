@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 2x2 Quad Tiles inside adaptive safe-zone -->
+    <path
+        android:fillColor="#0E293D"
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="2.5"
+        android:pathData="M28,28 L50,28 L50,50 L28,50 Z" />
+    <path
+        android:fillColor="#0E293D"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.5"
+        android:pathData="M58,28 L80,28 L80,50 L58,50 Z" />
+    <path
+        android:fillColor="#0E293D"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.5"
+        android:pathData="M28,58 L50,58 L50,80 L28,80 Z" />
+    <path
+        android:fillColor="#1E1B4B"
+        android:strokeColor="#818CF8"
+        android:strokeWidth="2.5"
+        android:pathData="M58,58 L80,58 L80,80 L58,80 Z" />
+    <!-- Center REC / Studio dot -->
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M54,49 A5,5 0 1,1 53.99,49 Z" />
+</vector>
