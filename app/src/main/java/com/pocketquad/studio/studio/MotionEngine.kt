@@ -33,6 +33,10 @@ class MotionEngine {
     var loopMode: String = "once"
     var alignBeforeStart: Boolean = true
     var autoRecord: Boolean = false
+    var ptzEnabled: Boolean = true
+    var panLocked: Boolean = false
+    var tiltLocked: Boolean = false
+    var gotoLabel: String = ""
 
     var phase: String = "idle" // idle, aligning_a, running_ab, running_ba, goto
     var progress: Double = 0.0

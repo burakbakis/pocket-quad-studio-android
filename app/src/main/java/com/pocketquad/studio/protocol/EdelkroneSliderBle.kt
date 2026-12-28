@@ -120,9 +120,11 @@ class EdelkroneSliderBle(private val context: Context) {
         var battery: Int = 100,
         var moving: Boolean = false,
         var slideCm: Double = 0.0,
-        var railLengthCm: Double = 15.0,
+        var railLengthCm: Double = 20.0,
         var speedPct: Int = 50,
         var syncWithMotion: Boolean = true,
+        var reconnecting: Boolean = false,
+        var reconnectAttempt: Int = 0,
         var error: String? = null,
         var scanned: List<ScannedSlider> = emptyList()
     )

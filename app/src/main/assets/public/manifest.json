@@ -1,0 +1,9 @@
+{
+  "name": "Pocket Quad Studio",
+  "short_name": "Quad Studio",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#060b16",
+  "theme_color": "#060b16"
+}

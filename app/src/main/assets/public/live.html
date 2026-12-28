@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Pocket Quad Studio — Unified Control</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Status, 3-Screen Navigation & Action Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <h1>POCKET QUAD STUDIO</h1>
+        </div>
+        <div class="network-pill" id="networkPill">
+          0/4 Live • Wi-Fi
+        </div>
+      </div>
+
+      <nav class="nav-tabs" id="navTabs" aria-label="Ana Ekran Sekmeleri">
+        <button class="nav-tab active" data-view="quad">
+          <span class="tab-icon">🎬</span> Quad Studio
+        </button>
+        <button class="nav-tab" data-view="slider" id="navTabSlider">
+          <span class="tab-icon">🎞</span> Slider &amp; Motion
+          <span class="tab-chip" id="navSliderChip">Cam 4</span>
+        </button>
+        <button class="nav-tab" data-view="control">
+          <span class="tab-icon">🎛</span> Camera Control
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <label class="fps-sync-group" title="Tüm kameralarda kare hızını eşitle">
+          <span>Sync</span>
+          <select id="fpsSyncSelect">
+            <option value="24">24p</option>
+            <option value="25" selected>25p</option>
+            <option value="30">30p</option>
+            <option value="50">50p</option>
+            <option value="60">60p</option>
+          </select>
+        </label>
+
+        <div class="audio-master-group" title="Çoklu Mikrofon Monitör Kontrolü">
+          <button class="btn btn-secondary" id="monitorAllBtn">🔇 Ses: Kapalı</button>
+          <input type="range" id="masterVolumeSlider" min="0" max="150" value="100" title="Kulaklık / Monitör Ses Seviyesi" />
+        </div>
+
+        <button class="btn btn-secondary" id="openBleBtn">BLE Scan</button>
+        <button class="btn btn-secondary" id="openRecDirBtn" title="PC ISO kayıt klasörünü değiştir">Klasör</button>
+        <button class="btn btn-secondary" id="toggleDumlBtn">DUML</button>
+        <button class="btn btn-pc-rec" id="pcRecAllBtn" title="1080p yayınları diske doğrudan kaydet">PC ISO</button>
+        <button class="btn btn-rec-all" id="recAllBtn">REC ALL</button>
+        <button class="btn btn-demo" id="demoToggleBtn">Demo</button>
+      </div>
+    </header>
+
+    <!-- ========================================================= -->
+    <!-- SCREEN 1: QUAD STUDIO (Default Opening View, Full-Width)  -->
+    <!-- ========================================================= -->
+    <main class="view-container active" id="viewQuad">
+      <div class="quad-stage">
+        <section class="camera-grid" id="cameraGrid" aria-label="4 Kamera Çoklu İzleme">
+          <!-- Dynamically rendered by app.js -->
+        </section>
+
+        <!-- Over-Video Solo PTZ HUD (Appears directly over video when a camera is Soloed) -->
+        <aside class="solo-ptz-hud hidden" id="soloPtzHud" aria-label="Solo Pan Tilt Kontrolü">
+          <div class="solo-hud-head">
+            <span class="solo-hud-title" id="soloHudTitle">CAM 1 • PAN/TILT</span>
+            <span class="telemetry-mini" id="soloHudTelemetry">PAN 0° • TILT 0°</span>
+            <button class="icon-btn" id="soloExitBtn" title="Quad 4'lü Görünüme Dön">✕</button>
+          </div>
+          <div class="solo-hud-body">
+            <div class="joystick-pad joystick-pad-sm" id="soloJoystickPad">
+              <div class="joystick-ring"></div>
+              <div class="joystick-crosshair-h"></div>
+              <div class="joystick-crosshair-v"></div>
+              <div class="joystick-knob" id="soloJoystickKnob"></div>
+            </div>
+            <div class="solo-hud-controls">
+              <div class="solo-hud-btn-row">
+                <button class="btn btn-panel btn-xs" id="soloResetAngleBtn">↺ Merkezle</button>
+                <button class="btn btn-panel btn-xs" id="soloFlip180Btn">180°</button>
+              </div>
+              <div class="zoom-quick-row zoom-quick-sm">
+                <button class="zoom-pill solo-zoom-pill" data-zoom="1">1x</button>
+                <button class="zoom-pill solo-zoom-pill" data-zoom="2">2x</button>
+                <button class="zoom-pill solo-zoom-pill" data-zoom="3">3x</button>
+              </div>
+              <input type="range" id="soloZoomSlider" min="1" max="3" step="0.1" value="1" class="zoom-slider" />
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- ========================================================= -->
+    <!-- SCREEN 2: SLIDER & MOTION (Synced with Cam 4 by Default)  -->
+    <!-- ========================================================= -->
+    <main class="view-container" id="viewSlider">
+      <div class="slider-workspace">
+        <!-- Left: Live Cam Preview + Micro Joystick + Motion Timeline -->
+        <section class="slider-left-col">
+          <div class="panel-card slider-preview-card">
+            <div class="slider-preview-head">
+              <div class="slider-slot-picker">
+                <span class="section-label">EŞLİ KAMERA</span>
+                <select id="sliderSlotSelect" class="compact-select">
+                  <option value="1">Cam 1</option>
+                  <option value="2">Cam 2</option>
+                  <option value="3">Cam 3</option>
+                  <option value="4" selected>Cam 4 (Slider Varsayılan)</option>
+                </select>
+                <span class="badge badge-cyan" id="sliderCamStatusBadge">Offline</span>
+              </div>
+              <div class="slider-preview-actions">
+                <span class="telemetry-mini" id="sliderCamTelemetry">PAN 0° • TILT 0° • 1.0x • RAY 0.0 cm</span>
+                <button class="tile-btn" id="sliderMezoArmF1Btn" title="Önizlemeye tıklayarak Mezopan F1 belirle">🎯 F1</button>
+                <button class="tile-btn" id="sliderMezoArmF2Btn" title="Önizlemeye tıklayarak Mezopan F2 belirle">🎯 F2</button>
+                <button class="tile-btn" id="sliderCamRecBtn">• REC</button>
+                <button class="tile-btn" id="sliderCamAudioBtn">🔇</button>
+              </div>
+            </div>
+
+            <div class="single-preview-stage" id="sliderPreviewStage">
+              <canvas class="single-preview-canvas" id="sliderPreviewCanvas"></canvas>
+              <img class="single-preview-stream hidden" id="sliderPreviewStream" alt="Slider camera live feed" />
+              <div class="single-preview-overlay" id="sliderPreviewOverlay">
+                <div class="mezo-marker f1 hidden" id="mezoMarkerF1">F1</div>
+                <div class="mezo-marker f2 hidden" id="mezoMarkerF2">F2</div>
+                <div class="mezo-arm-banner hidden" id="mezoArmBanner">Hedef noktaya tıklayın</div>
+              </div>
+            </div>
+
+            <!-- Inline Quick Gimbal & Zoom Bar for A/B Framing -->
+            <div class="slider-framing-bar">
+              <div class="joystick-pad joystick-pad-mini" id="sliderJoystickPad" title="Kadraj ayarı için sürükleyin">
+                <div class="joystick-ring"></div>
+                <div class="joystick-crosshair-h"></div>
+                <div class="joystick-crosshair-v"></div>
+                <div class="joystick-knob" id="sliderJoystickKnob"></div>
+              </div>
+              <div class="framing-right">
+                <div class="framing-top-row">
+                  <button class="btn btn-panel btn-xs" id="sliderResetAngleBtn">↺ Merkez</button>
+                  <button class="btn btn-panel btn-xs" id="sliderGoControlBtn">🎛 Tam Kontrol</button>
+                  <span class="zoom-readout" id="sliderZoomReadout">1.0x</span>
+                </div>
+                <div class="zoom-quick-row">
+                  <button class="zoom-pill slider-zoom-pill" data-zoom="1">1x</button>
+                  <button class="zoom-pill slider-zoom-pill" data-zoom="2">2x</button>
+                  <button class="zoom-pill slider-zoom-pill" data-zoom="3">3x</button>
+                  <input type="range" id="sliderZoomSlider" min="1" max="3" step="0.1" value="1" class="zoom-slider" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Transport & Progress Timeline -->
+          <div class="panel-card motion-transport-card">
+            <div class="section-label-row">
+              <span class="section-label">SENKRON HAREKET OYNATICI (KAMERA + RAY)</span>
+              <span class="motion-phase-pill" id="motionPhaseBadge">Beklemede</span>
+            </div>
+            <div class="motion-progress-wrap">
+              <span class="pt-tag">A</span>
+              <div class="motion-progress-track">
+                <div class="motion-progress-fill" id="motionProgressFill"></div>
+              </div>
+              <span class="pt-tag">B</span>
+              <span class="telemetry-mini" id="motionTimerReadout">0.0s / 15.0s</span>
+            </div>
+            <div class="motion-transport-btns">
+              <button class="btn btn-secondary" id="motionGotoABtn">⏮ A'ya Git</button>
+              <button class="btn btn-start-motion" id="motionStartBtn">▶ HAREKETİ BAŞLAT (A → B)</button>
+              <button class="btn btn-stop-motion" id="motionStopBtn">■ ACİL DURDUR</button>
+              <button class="btn btn-secondary" id="motionGotoBBtn">⏭ B'ye Git</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right: Unified A/B Keypoints, Edelkrone SliderONE V2, Mezopan, Presets -->
+        <section class="slider-right-col">
+          <!-- Unified Point A & Point B -->
+          <div class="panel-card">
+            <div class="section-label-row">
+              <span class="section-label">A ↔ B NOKTALARI (KAMERA + SLIDER RAYI)</span>
+              <button class="btn btn-panel btn-xs" id="motionSwapBtn">⇄ A ↔ B Ters Çevir</button>
+            </div>
+
+            <div class="ab-grid">
+              <div class="ab-box">
+                <div class="ab-box-head">
+                  <span class="ab-badge a">NOKTA A</span>
+                  <button class="btn btn-primary btn-xs" id="captureABtn">📍 Mevcuttan Al</button>
+                </div>
+                <div class="ab-inputs">
+                  <label>Pan° <input type="number" step="0.5" id="ptAPan" /></label>
+                  <label>Tilt° <input type="number" step="0.5" id="ptATilt" /></label>
+                  <label>Zoom <input type="number" step="0.1" min="1" max="3" id="ptAZoom" /></label>
+                  <label>Ray cm <input type="number" step="0.1" min="0" max="20" id="ptASlideCm" /></label>
+                </div>
+              </div>
+
+              <div class="ab-box">
+                <div class="ab-box-head">
+                  <span class="ab-badge b">NOKTA B</span>
+                  <button class="btn btn-primary btn-xs" id="captureBBtn">📍 Mevcuttan Al</button>
+                </div>
+                <div class="ab-inputs">
+                  <label>Pan° <input type="number" step="0.5" id="ptBPan" /></label>
+                  <label>Tilt° <input type="number" step="0.5" id="ptBTilt" /></label>
+                  <label>Zoom <input type="number" step="0.1" min="1" max="3" id="ptBZoom" /></label>
+                  <label>Ray cm <input type="number" step="0.1" min="0" max="20" id="ptBSlideCm" /></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="motion-params-grid">
+              <label>
+                <span>Süre (sn)</span>
+                <input type="number" id="motionDurationInput" min="2" max="180" step="1" value="15" />
+              </label>
+              <label>
+                <span>Hareket Eğrisi</span>
+                <select id="motionEasingSelect">
+                  <option value="quintic">S-Eğrisi (Sinematik)</option>
+                  <option value="sine">Yumuşak Sinüs</option>
+                  <option value="linear">Sabit Hız (Linear)</option>
+                  <option value="ease_in">Yavaş Başla</option>
+                  <option value="ease_out">Yavaş Dur</option>
+                </select>
+              </label>
+              <label>
+                <span>Döngü</span>
+                <select id="motionLoopSelect">
+                  <option value="once">Tek Sefer (A→B)</option>
+                  <option value="pingpong">Pinpon (A↔B)</option>
+                  <option value="loop_a">Tekrar (A→B)</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="motion-toggles-row">
+              <label class="chk-pill"><input type="checkbox" id="motionAlignChk" checked /> Başlamadan A'ya Hizala</label>
+              <label class="chk-pill"><input type="checkbox" id="motionAutoRecChk" /> Kayıtla Başlat</label>
+            </div>
+          </div>
+
+          <!-- Edelkrone SliderONE V2 Hardware Card -->
+          <div class="panel-card">
+            <div class="section-label-row">
+              <span class="section-label">EDELKRONE SLIDERONE V2 (BLE)</span>
+              <span class="telemetry-mini" id="sliderHardwareStatus">Bağlı Değil</span>
+            </div>
+
+            <div class="slider-connect-row">
+              <button class="btn btn-primary btn-xs" id="sliderScanBtn">🔍 Slider Tara</button>
+              <button class="btn btn-secondary btn-xs" id="sliderConnectBtn">🔗 Bağlan</button>
+              <button class="btn btn-secondary btn-xs hidden" id="sliderDisconnectBtn">✕ Kes</button>
+              <label class="chk-pill"><input type="checkbox" id="sliderSyncChk" checked /> Kamerayla Senkronize</label>
+            </div>
+
+            <div class="slider-devices-mini hidden" id="sliderDevicesMini"></div>
+
+            <div class="slider-rail-row">
+              <span class="telemetry-mini" id="sliderPosReadout">0.00 / 20.0 cm</span>
+              <input type="range" id="sliderRailRange" min="0" max="20" step="0.1" value="0" />
+            </div>
+
+            <div class="slider-jog-row">
+              <button class="btn btn-panel btn-xs" id="sliderJogLeftBtn">◀ Sol</button>
+              <button class="btn btn-panel btn-xs" id="sliderJogStopBtn">■ Dur</button>
+              <button class="btn btn-panel btn-xs" id="sliderJogRightBtn">Sağ ▶</button>
+              <label class="speed-inline">
+                <span>Hız %</span>
+                <input type="number" id="sliderSpeedInput" min="5" max="100" value="50" />
+              </label>
+            </div>
+          </div>
+
+          <!-- Mezopan (Rack Focus F1 <-> F2) -->
+          <div class="panel-card">
+            <div class="section-label-row">
+              <span class="section-label">MEZOPAN (NETLİK KAYDIRMA F1 ↔ F2)</span>
+              <span class="telemetry-mini" id="mezoStatusReadout">F1 (0.33, 0.50) • F2 (0.68, 0.50)</span>
+            </div>
+            <div class="mezo-actions-row">
+              <button class="btn btn-panel btn-xs" id="mezoPull1Btn">▶ F1 Netle</button>
+              <button class="btn btn-panel btn-xs" id="mezoPull2Btn">▶ F2 Netle</button>
+              <label class="chk-pill"><input type="checkbox" id="mezoSyncChk" /> A→B Hareketinde Geçiş</label>
+              <label class="speed-inline">
+                <span>Tetik %</span>
+                <input type="number" id="mezoTriggerPctInput" min="5" max="95" value="50" />
+              </label>
+            </div>
+          </div>
+
+          <!-- Ready Motion Setups -->
+          <div class="panel-card">
+            <div class="section-label-row">
+              <span class="section-label">HAZIR HAREKET SETUPLARI</span>
+              <button class="btn btn-save-preset" id="saveMotionSetupBtn">+ Setup Kaydet</button>
+            </div>
+            <div class="motion-setups-list" id="motionSetupsList"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- ========================================================= -->
+    <!-- SCREEN 3: CAMERA CONTROL & SETUP STUDIO                   -->
+    <!-- ========================================================= -->
+    <main class="view-container" id="viewControl">
+      <div class="control-workspace">
+        <!-- Left: Camera Slot Selector, Preview, Full PTZ, AF & Cam 2 Speaker Presets -->
+        <section class="control-left-col">
+          <div class="panel-card target-card">
+            <div class="target-header">
+              <span class="section-label">HEDEF KAMERA SEÇİMİ</span>
+              <button class="pill-toggle" id="syncAllControlBtn" title="Çevrimiçi tüm kameraları aynı anda kontrol et">
+                ALL SYNC
+              </button>
+            </div>
+            <div class="target-tabs" id="targetTabs"></div>
+          </div>
+
+          <div class="panel-card control-preview-card">
+            <div class="slider-preview-head">
+              <div class="control-name-wrap">
+                <span class="section-label" id="controlCamName">CAM 1</span>
+                <button class="icon-btn" id="controlRenameBtn" title="Kamerayı yeniden adlandır">✎</button>
+              </div>
+              <div class="slider-preview-actions">
+                <span class="telemetry-mini" id="panelTelemetry">PAN 0° • TILT 0°</span>
+                <button class="tile-btn" id="controlRecBtn">• REC</button>
+                <button class="tile-btn" id="controlPcRecBtn">PC ISO</button>
+                <button class="tile-btn" id="controlAudioBtn">🔇</button>
+                <button class="tile-btn" id="controlRefreshTelBtn" title="Kameradan ayarları oku (00/99)">↻ Oku</button>
+              </div>
+            </div>
+            <div class="single-preview-stage single-preview-sm" id="controlPreviewStage">
+              <canvas class="single-preview-canvas" id="controlPreviewCanvas"></canvas>
+              <img class="single-preview-stream hidden" id="controlPreviewStream" alt="Selected camera preview" />
+            </div>
+          </div>
+
+          <div class="control-ptz-grid">
+            <div class="panel-card joystick-card">
+              <div class="section-label-row">
+                <span class="section-label">PAN / TILT JOYSTICK</span>
+              </div>
+              <div class="joystick-pad" id="joystickPad">
+                <div class="joystick-ring"></div>
+                <div class="joystick-crosshair-h"></div>
+                <div class="joystick-crosshair-v"></div>
+                <div class="joystick-knob" id="joystickKnob"></div>
+              </div>
+              <div class="joystick-actions">
+                <button class="btn btn-panel" id="resetAngleBtn">↺ Merkezle</button>
+                <button class="btn btn-panel" id="flip180Btn">Flip 180°</button>
+              </div>
+            </div>
+
+            <div class="control-ptz-side">
+              <div class="panel-card zoom-card">
+                <div class="section-label-row">
+                  <span class="section-label">ZOOM</span>
+                  <span class="zoom-readout" id="zoomReadout">1.0x (20mm eq)</span>
+                </div>
+                <div class="zoom-quick-row">
+                  <button class="zoom-pill control-zoom-pill" data-zoom="1">1x</button>
+                  <button class="zoom-pill control-zoom-pill" data-zoom="2">2x</button>
+                  <button class="zoom-pill control-zoom-pill" data-zoom="3">3x</button>
+                </div>
+                <input type="range" id="zoomSlider" min="1" max="3" step="0.1" value="1" class="zoom-slider" />
+              </div>
+
+              <div class="panel-card af-card">
+                <div class="section-label-row">
+                  <span class="section-label">AUTOFOCUS &amp; TRACK</span>
+                  <span class="telemetry-mini" id="afStatusReadout">AF-C</span>
+                </div>
+                <div class="af-mode-row">
+                  <button class="af-pill" data-focus-mode="af-c">AF-C</button>
+                  <button class="af-pill" data-focus-mode="af-s">AF-S</button>
+                  <button class="af-pill tap-focus-btn" id="tapFocusModeBtn">🎯 Tap Focus</button>
+                </div>
+                <div class="af-track-row" id="afTrackRow">
+                  <button class="af-subpill" data-af-track="default">Default</button>
+                  <button class="af-subpill" data-af-track="showcase">Showcase</button>
+                  <button class="af-subpill" data-af-track="lock">Lock</button>
+                  <button class="af-subpill" data-af-track="priority">Priority</button>
+                </div>
+              </div>
+
+              <!-- Cam 2 Quick Speaker A/B/C/D Manager -->
+              <div class="panel-card speaker-control-card">
+                <div class="section-label-row">
+                  <span class="section-label">CAM 2 KONUŞMACI KONUMLARI (A/B/C/D)</span>
+                </div>
+                <div class="speaker-ctrl-grid" id="controlSpeakerGrid"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card presets-card">
+            <div class="section-label-row">
+              <span class="section-label">KAYITLI AÇI PRESETLERİ</span>
+              <button class="btn btn-save-preset" id="savePresetBtn">+ Kaydet</button>
+            </div>
+            <div class="presets-list" id="presetsList"></div>
+          </div>
+        </section>
+
+        <!-- Right: Full Setup Studio (0x02 / 0x00:99) -->
+        <section class="control-right-col">
+          <div class="panel-card setup-profiles-card">
+            <div class="section-label-row">
+              <span class="section-label">SETUP PROFİLLERİ</span>
+              <button class="btn btn-save-preset" id="saveSetupProfileBtn">+ Profil Kaydet</button>
+            </div>
+            <div class="setup-profiles-list" id="setupProfilesList"></div>
+          </div>
+
+          <div class="panel-card setup-settings-card">
+            <div class="section-label-row">
+              <span class="section-label">KAMERA GÖRÜNTÜ, POZLAMA &amp; SES AYARLARI</span>
+              <span class="telemetry-mini" id="setupTargetBadge">Cam 1</span>
+            </div>
+
+            <div class="setup-form-grid">
+              <label>
+                <span>Çekim Modu (02/E1)</span>
+                <select id="setShootingMode"></select>
+              </label>
+              <label>
+                <span>Çözünürlük &amp; Oran (02/18)</span>
+                <select id="setResolutionKey"></select>
+              </label>
+              <label>
+                <span>Kare Hızı (FPS)</span>
+                <select id="setFps"></select>
+              </label>
+              <label>
+                <span>Renk Profili (02/42)</span>
+                <select id="setColorProfile"></select>
+              </label>
+            </div>
+
+            <div class="setup-divider"></div>
+
+            <div class="setup-form-grid">
+              <label>
+                <span>Pozlama Modu (02/1E)</span>
+                <select id="setExposureMode">
+                  <option value="auto">Otomatik (Auto)</option>
+                  <option value="manual">Manuel (M)</option>
+                </select>
+              </label>
+              <label>
+                <span>Enstantane / Shutter (02/28)</span>
+                <select id="setShutterDenom"></select>
+              </label>
+              <label>
+                <span>Manuel ISO (02/2A)</span>
+                <select id="setManualIso"></select>
+              </label>
+              <label>
+                <span>Auto ISO Max (02/8E)</span>
+                <select id="setIsoMax"></select>
+              </label>
+              <label>
+                <span>Pozlama Telafisi / EV (02/2E)</span>
+                <select id="setEvLabel"></select>
+              </label>
+              <label>
+                <span>Ses Kanalı (02/8E)</span>
+                <select id="setAudioChannel">
+                  <option value="stereo">Stereo</option>
+                  <option value="mono">Mono</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="setup-divider"></div>
+
+            <div class="setup-wb-row">
+              <label>
+                <span>Beyaz Dengesi (02/2C)</span>
+                <select id="setWbMode">
+                  <option value="auto">Otomatik (AWB)</option>
+                  <option value="custom">Manuel Kelvin (K)</option>
+                </select>
+              </label>
+              <label class="wb-kelvin-wrap" id="wbKelvinWrap">
+                <span>Kelvin: <strong id="wbKelvinReadout">5600K</strong></span>
+                <input type="range" id="setWbKelvin" min="2000" max="10000" step="100" value="5600" />
+              </label>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Collapsible DUML Protocol Inspector -->
+    <section class="duml-drawer hidden" id="dumlDrawer">
+      <div class="duml-drawer-header">
+        <span>DUML PROTOCOL INSPECTOR (BLE FFF5 / WIFI UDP:9004 / SLIDERONE)</span>
+        <button class="btn btn-ghost" id="closeDumlBtn">✕</button>
+      </div>
+      <div class="duml-log-list" id="dumlLogList"></div>
+    </section>
+  </div>
+
+  <!-- BLE Scan & Wi-Fi Provisioning Modal -->
+  <div class="modal-backdrop hidden" id="bleModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>BLE Discovery &amp; Wi-Fi Provisioning</h2>
+        <button class="btn btn-ghost" id="closeBleBtn">✕</button>
+      </div>
+      <p class="modal-sub">
+        DJI Osmo Pocket kameralarını (BLE <code>0xFFF0</code>) tarar, yerel Wi-Fi ağına bağlar (DUML <code>0x07/0x47</code>) ve UDP <code>9004</code> üzerinden eşler.
+      </p>
+
+      <div class="ble-form-grid">
+        <label>
+          <span>Hedef Slot</span>
+          <select id="bleSlotSelect">
+            <option value="1">Cam 1</option>
+            <option value="2">Cam 2</option>
+            <option value="3">Cam 3</option>
+            <option value="4">Cam 4</option>
+          </select>
+        </label>
+        <label>
+          <span>Yerel Wi-Fi SSID</span>
+          <input type="text" id="bleSsidInput" placeholder="ör. bakisNET_hi" />
+        </label>
+        <label>
+          <span>Wi-Fi Şifresi</span>
+          <input type="password" id="blePassInput" placeholder="Opsiyonel" />
+        </label>
+        <label>
+          <span>Doğrudan IP (Real UDP)</span>
+          <input type="text" id="bleManualIpInput" placeholder="ör. 192.168.0.215" />
+        </label>
+        <label>
+          <span>Yayın Kalitesi (RTMP -> PC ISO)</span>
+          <select id="bleQualitySelect">
+            <option value="1080p|8000" selected>1080p • 8 Mbps (Yüksek Kalite)</option>
+            <option value="1080p|10000">1080p • 10 Mbps (Maks Kalite)</option>
+            <option value="720p|4000">720p • 4 Mbps (Düşük Yük)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="ble-scan-bar">
+        <button class="btn btn-primary" id="runBleScanBtn">Scan BLE Cameras</button>
+        <span class="ble-scan-status" id="bleScanStatus">Taramaya hazır</span>
+      </div>
+
+      <div class="ble-devices-list" id="bleDevicesList"></div>
+    </div>
+  </div>
+
+  <!-- Recordings Folder Modal -->
+  <div class="modal-backdrop hidden" id="recDirModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>PC ISO Kayıt Klasörü</h2>
+        <button class="btn btn-ghost" id="closeRecDirBtn">✕</button>
+      </div>
+      <p class="modal-sub">
+        <code>PC ISO</code> ile kaydedilen 1080p dosyaların saklanacağı klasörü seçin.
+      </p>
+      <div class="recdir-row">
+        <input type="text" id="recDirInput" placeholder="C:\Users\...\Videos\PocketQuadStudio" />
+        <button class="btn btn-primary" id="browseRecDirBtn">Gözat...</button>
+      </div>
+      <div class="recdir-actions">
+        <button class="btn btn-primary" id="saveRecDirBtn">Kaydet</button>
+        <button class="btn btn-secondary" id="exploreRecDirBtn">Klasörü Aç</button>
+        <span class="ble-scan-status" id="recDirStatus"></span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

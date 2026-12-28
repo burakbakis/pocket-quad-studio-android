@@ -54,6 +54,57 @@ class StudioConfigStore(private val context: Context) {
         prefs.edit().putInt("sliderSlotId", slotId.coerceIn(1, 4)).apply()
     }
 
+    fun loadString(key: String, defVal: String): String = prefs.getString(key, defVal) ?: defVal
+    fun loadInt(key: String, defVal: Int): Int = prefs.getInt(key, defVal)
+    fun loadBoolean(key: String, defVal: Boolean): Boolean = prefs.getBoolean(key, defVal)
+
+    fun saveStudioPrefs(
+        ssid: String,
+        syncedFps: Int,
+        screenFormat: String,
+        qualityTier: String,
+        dumlEnabled: Boolean,
+        recordingsDir: String?,
+        lastSessionName: String?
+    ) {
+        prefs.edit().apply {
+            putString("ssid", ssid)
+            putInt("syncedFps", syncedFps)
+            putString("screenFormat", screenFormat)
+            putString("qualityTier", qualityTier)
+            putBoolean("dumlEnabled", dumlEnabled)
+            if (!recordingsDir.isNullOrBlank()) putString("recordingsDir", recordingsDir)
+            if (!lastSessionName.isNullOrBlank()) putString("lastSessionName", lastSessionName)
+        }.apply()
+    }
+
+    fun loadLockPattern(): List<Int> {
+        val raw = prefs.getString("lockPatternJson", null) ?: return listOf(1, 2, 3, 4)
+        return try {
+            val arr = JSONArray(raw)
+            val out = mutableListOf<Int>()
+            for (i in 0 until arr.length()) {
+                val n = arr.optInt(i)
+                if (n in 1..4) out.add(n)
+            }
+            if (out.size >= 4) out else listOf(1, 2, 3, 4)
+        } catch (_: Throwable) {
+            listOf(1, 2, 3, 4)
+        }
+    }
+
+    fun saveLockPattern(pattern: List<Int>) {
+        val arr = JSONArray()
+        pattern.forEach { arr.put(it) }
+        prefs.edit().putString("lockPatternJson", arr.toString()).apply()
+    }
+
+    fun loadKnownBleDevicesJson(): String = prefs.getString("knownBleDevicesJson", "[]") ?: "[]"
+
+    fun saveKnownBleDevicesJson(jsonStr: String) {
+        prefs.edit().putString("knownBleDevicesJson", jsonStr).apply()
+    }
+
     fun loadCameraNames(): MutableMap<Int, String> {
         val out = mutableMapOf<Int, String>()
         val raw = prefs.getString("cameraNamesJson", null) ?: return out
@@ -110,6 +161,33 @@ class StudioConfigStore(private val context: Context) {
             scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
             file.writeBytes(baos.toByteArray())
             file.absolutePath
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveSpeakerThumbnailDataUrl(slotKey: String, dataUrl: String): String? {
+        return try {
+            val comma = dataUrl.indexOf(',')
+            if (comma < 0) return null
+            val b64 = dataUrl.substring(comma + 1)
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val dir = File(context.filesDir, "speaker_thumbs").apply { mkdirs() }
+            val file = File(dir, "speaker_${slotKey.uppercase()}.jpg")
+            file.writeBytes(bytes)
+            file.absolutePath
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun loadSpeakerThumbnailDataUrl(path: String?): String? {
+        if (path.isNullOrBlank()) return null
+        return try {
+            val f = File(path)
+            if (!f.exists()) return null
+            val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
         } catch (_: Throwable) {
             null
         }

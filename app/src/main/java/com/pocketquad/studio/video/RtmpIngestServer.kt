@@ -1,16 +1,22 @@
 package com.pocketquad.studio.video
 
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.Image
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.view.Surface
 import java.io.ByteArrayOutputStream
@@ -168,6 +174,18 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
     var listener: RtmpSlotListener? = null
     private val slots = mutableMapOf<Int, RtmpSlotServer>()
 
+    var recordingsDir: File = defaultRecordingsRoot(context)
+        private set
+
+    fun setRecordingsDir(path: String): File {
+        val candidate = File(path.trim())
+        candidate.mkdirs()
+        if (candidate.exists() && candidate.isDirectory) {
+            recordingsDir = candidate
+        }
+        return recordingsDir
+    }
+
     fun portForSlot(slotId: Int): Int = basePort + maxOf(0, slotId - 1)
 
     fun rtmpUrl(hostIp: String, slotId: Int): String = "rtmp://$hostIp:${portForSlot(slotId)}/live/cam$slotId"
@@ -183,12 +201,18 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
         ensureListener(slotId).attachSurface(surface)
     }
 
+    fun waitNextJpeg(slotId: Int, lastSeq: Long, timeoutMs: Long = 1500L): Pair<Long, ByteArray?> {
+        return slots[slotId]?.waitNextJpeg(lastSeq, timeoutMs) ?: (lastSeq to null)
+    }
+
+    fun latestJpeg(slotId: Int): ByteArray? = slots[slotId]?.latestJpegBytes()
+
     fun setAudioMonitored(slotId: Int, monitored: Boolean) {
         slots[slotId]?.setAudioMonitored(monitored)
     }
 
-    fun startLocalRecording(slotId: Int, cameraName: String, completion: (File?) -> Unit) {
-        ensureListener(slotId).startRecording(cameraName, completion)
+    fun startLocalRecording(slotId: Int, cameraName: String, targetDir: File? = null, completion: (File?) -> Unit) {
+        ensureListener(slotId).startRecording(cameraName, targetDir ?: recordingsDir, completion)
     }
 
     fun stopLocalRecording(slotId: Int, completion: ((File?) -> Unit)? = null) {
@@ -199,6 +223,20 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
     fun stopAll() {
         slots.values.forEach { it.stop() }
         slots.clear()
+    }
+
+    companion object {
+        fun defaultRecordingsRoot(context: Context): File {
+            val publicMovies = try {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "PocketQuadStudio").apply { mkdirs() }
+            } catch (_: Throwable) {
+                null
+            }
+            if (publicMovies != null && publicMovies.exists() && publicMovies.canWrite()) {
+                return publicMovies
+            }
+            return File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir, "PocketQuadStudio").apply { mkdirs() }
+        }
     }
 }
 
@@ -216,6 +254,15 @@ class RtmpSlotServer(
     private var activeClient: Socket? = null
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
+    private var mjpegThread: HandlerThread? = null
+    private var mjpegHandler: Handler? = null
+    private var mjpegReader: ImageReader? = null
+    private var mjpegReaderW = 0
+    private var mjpegReaderH = 0
+    private val jpegLock = Object()
+    private var latestJpeg: ByteArray? = null
+    private var latestJpegSeq = 0L
+    private var lastJpegEncodeMs = 0L
     private var spsAnnexB: ByteArray? = null
     private var ppsAnnexB: ByteArray? = null
     private var naluLenSize = 4
@@ -317,7 +364,7 @@ class RtmpSlotServer(
         }
     }
 
-    fun startRecording(cameraName: String, completion: (File?) -> Unit) {
+    fun startRecording(cameraName: String, targetDir: File? = null, completion: (File?) -> Unit) {
         Thread({
             synchronized(muxLock) {
                 val sps = spsAnnexB
@@ -326,10 +373,7 @@ class RtmpSlotServer(
                     main.post { completion(null) }
                     return@synchronized
                 }
-                val dir = File(
-                    context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
-                    "PocketQuadStudio"
-                )
+                val dir = targetDir ?: RtmpIngestManager.defaultRecordingsRoot(context)
                 dir.mkdirs()
                 val safe = cameraName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                 val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
@@ -770,19 +814,133 @@ class RtmpSlotServer(
             spsAnnexB = sps
             ppsAnnexB = pps
             waitingKeyframeAfterReset = true
-            if (surface != null) {
-                configureCodec(sps, pps)
-            }
+            configureCodec(sps, pps)
         }
         emitLog("RTMP H.264 SPS/PPS alindi")
     }
 
+    fun latestJpegBytes(): ByteArray? = synchronized(jpegLock) { latestJpeg }
+
+    fun waitNextJpeg(lastSeq: Long, timeoutMs: Long = 1500L): Pair<Long, ByteArray?> {
+        synchronized(jpegLock) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!stopped && latestJpegSeq <= lastSeq) {
+                val rem = deadline - System.currentTimeMillis()
+                if (rem <= 0L) break
+                try { jpegLock.wait(rem) } catch (_: Throwable) { break }
+            }
+            return latestJpegSeq to latestJpeg
+        }
+    }
+
+    private fun ensureMjpegReader(width: Int, height: Int): Surface? {
+        val w = width.coerceIn(320, 1920)
+        val h = height.coerceIn(240, 1920)
+        val existing = mjpegReader
+        if (existing != null && mjpegReaderW == w && mjpegReaderH == h) {
+            return existing.surface
+        }
+        try { mjpegReader?.close() } catch (_: Throwable) {}
+        if (mjpegThread == null) {
+            val ht = HandlerThread("rtmp-mjpeg-$slotId").apply { start() }
+            mjpegThread = ht
+            mjpegHandler = Handler(ht.looper)
+        }
+        val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 2)
+        reader.setOnImageAvailableListener({ r ->
+            var img: Image? = null
+            try {
+                img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val now = System.currentTimeMillis()
+                if (now - lastJpegEncodeMs < 55L) return@setOnImageAvailableListener
+                lastJpegEncodeMs = now
+                val jpeg = encodeYuvImageToJpeg(img)
+                if (jpeg != null) {
+                    synchronized(jpegLock) {
+                        latestJpeg = jpeg
+                        latestJpegSeq += 1L
+                        jpegLock.notifyAll()
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { img?.close() } catch (_: Throwable) {}
+            }
+        }, mjpegHandler)
+        mjpegReader = reader
+        mjpegReaderW = w
+        mjpegReaderH = h
+        return reader.surface
+    }
+
+    private fun encodeYuvImageToJpeg(img: Image): ByteArray? {
+        val planes = img.planes
+        if (planes.size < 3) return null
+        val iw = img.width
+        val ih = img.height
+        if (iw <= 0 || ih <= 0) return null
+        val step = if (iw > 720 || ih > 720) 2 else 1
+        val outW = (iw / step) and 0xFFFE
+        val outH = (ih / step) and 0xFFFE
+        if (outW < 16 || outH < 16) return null
+
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yRow = yPlane.rowStride
+        val yPix = yPlane.pixelStride
+        val uRow = uPlane.rowStride
+        val uPix = uPlane.pixelStride
+        val vRow = vPlane.rowStride
+        val vPix = vPlane.pixelStride
+
+        val nv21 = ByteArray(outW * outH * 3 / 2)
+        var dst = 0
+        for (r in 0 until outH) {
+            val sr = r * step
+            val rowOff = sr * yRow
+            if (step == 1 && yPix == 1 && rowOff + outW <= yBuf.limit()) {
+                yBuf.position(rowOff)
+                yBuf.get(nv21, dst, outW)
+                dst += outW
+            } else {
+                for (c in 0 until outW) {
+                    val idx = rowOff + c * step * yPix
+                    nv21[dst++] = if (idx < yBuf.limit()) yBuf.get(idx) else 0
+                }
+            }
+        }
+        val uvH = outH / 2
+        val uvW = outW / 2
+        for (r in 0 until uvH) {
+            val sr = r * step
+            val uOff = sr * uRow
+            val vOff = sr * vRow
+            for (c in 0 until uvW) {
+                val sc = c * step
+                val vi = vOff + sc * vPix
+                val ui = uOff + sc * uPix
+                nv21[dst++] = if (vi < vBuf.limit()) vBuf.get(vi) else 128.toByte()
+                nv21[dst++] = if (ui < uBuf.limit()) uBuf.get(ui) else 128.toByte()
+            }
+        }
+        val yuv = YuvImage(nv21, ImageFormat.NV21, outW, outH, null)
+        val baos = ByteArrayOutputStream()
+        yuv.compressToJpeg(Rect(0, 0, outW, outH), 68, baos)
+        return baos.toByteArray()
+    }
+
     @Synchronized
     private fun configureCodec(sps: ByteArray, pps: ByteArray) {
-        val surf = surface ?: return
-        releaseCodec()
+        val cfgW = if (videoWidth > 0) videoWidth else 1280
+        val cfgH = if (videoHeight > 0) videoHeight else 720
+        val surf = surface ?: ensureMjpegReader(cfgW, cfgH) ?: return
+        releaseCodecOnly()
         try {
-            val fmt = MediaFormat.createVideoFormat("video/avc", maxOf(640, videoWidth), maxOf(360, videoHeight))
+            val fmt = MediaFormat.createVideoFormat("video/avc", cfgW, cfgH)
             fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
             fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
             val c = MediaCodec.createDecoderByType("video/avc")
@@ -792,12 +950,12 @@ class RtmpSlotServer(
             waitingKeyframeAfterReset = true
         } catch (e: Throwable) {
             emitLog("MediaCodec hata: ${e.message}")
-            releaseCodec()
+            releaseCodecOnly()
         }
     }
 
     @Synchronized
-    private fun releaseCodec() {
+    private fun releaseCodecOnly() {
         val c = codec
         codec = null
         if (c != null) {
@@ -807,8 +965,23 @@ class RtmpSlotServer(
     }
 
     @Synchronized
+    private fun releaseCodec() {
+        releaseCodecOnly()
+        try { mjpegReader?.close() } catch (_: Throwable) {}
+        mjpegReader = null
+        mjpegReaderW = 0
+        mjpegReaderH = 0
+        try { mjpegThread?.quitSafely() } catch (_: Throwable) {}
+        mjpegThread = null
+        mjpegHandler = null
+        synchronized(jpegLock) {
+            latestJpeg = null
+            jpegLock.notifyAll()
+        }
+    }
+
+    @Synchronized
     private fun feedDecoder(annexB: ByteArray, ptsUs: Long, isKey: Boolean, sps: ByteArray, pps: ByteArray) {
-        if (surface == null) return
         if (codec == null) configureCodec(sps, pps)
         val c = codec ?: return
         if (waitingKeyframeAfterReset) {

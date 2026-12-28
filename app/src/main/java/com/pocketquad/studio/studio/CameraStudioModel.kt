@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import com.pocketquad.studio.protocol.DjiBleProvisioner
+import com.pocketquad.studio.protocol.DiscoveredBleCamera
 import com.pocketquad.studio.protocol.DjiUdpSession
 import com.pocketquad.studio.protocol.DumlCodec
 import com.pocketquad.studio.protocol.EdelkroneSliderBle
@@ -16,7 +17,14 @@ import com.pocketquad.studio.protocol.NetworkInterfaceHelper
 import com.pocketquad.studio.protocol.SetupCodec
 import com.pocketquad.studio.video.RtmpIngestManager
 import com.pocketquad.studio.video.RtmpSlotListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.round
@@ -56,6 +64,8 @@ data class StudioCameraState(
     var isRealHardware: Boolean = false,
     var online: Boolean = false,
     var streaming: Boolean = false,
+    var mac: String? = null,
+    var rssi: Int? = null,
     var ip: String? = null,
     var rtmpUrl: String? = null,
     var pan: Double = 0.0,
@@ -94,10 +104,53 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     var selectedCameraId = 1
     var soloCameraId: Int? = null
     var syncAllControl = false
-    var syncedFps = 25
+    var syncedFps = configStore.loadInt("syncedFps", 25)
+    var ssid: String = configStore.loadString("ssid", "")
+    var screenFormat: String = configStore.loadString("screenFormat", "16:9")
+    var qualityTier: String = configStore.loadString("qualityTier", "1080p_8m")
+    var streamBitrateKbps: Int = bitrateForTier(qualityTier)
+    var streamResolution: String = resForTier(qualityTier)
+    var dumlEnabled: Boolean = configStore.loadBoolean("dumlEnabled", true)
+    var cameraPowerSave: Boolean = false
+    var lockPattern: List<Int> = configStore.loadLockPattern()
+    var lastSessionName: String? = configStore.loadString("lastSessionName", "").ifBlank { null }
+    var takipLockPan: Boolean = false
+    var takipLockTilt: Boolean = false
+
+    var autoRejiEnabled: Boolean = false
+    var autoRejiTargetSec: Int = 10
+    var autoRejiMaxHoldSec: Int = 18
+    var autoRejiSilenceDb: Double = -42.0
+    var autoRejiMinPauseMs: Int = 320
+    var autoRejiHoldElapsedSec: Double = 0.0
+    private var autoRejiSilenceAccMs: Long = 0L
+    var autoRejiPhase: String = "idle"
+    private val autoRejiBag = mutableListOf<Int>()
+
+    data class RejiMarker(val id: String, val label: String, val note: String, val cameraId: Int, val atMs: Long)
+    data class RejiCut(val cameraId: Int, val atMs: Long)
+    data class KnownBleDevice(
+        var id: String,
+        var name: String,
+        var model: String,
+        var mac: String,
+        var rssi: Int = -65,
+        var status: String = "offline",
+        var assignedSlot: Int? = null,
+        var ip: String? = null
+    )
+
+    val rejiMarkers = CopyOnWriteArrayList<RejiMarker>()
+    val rejiCuts = CopyOnWriteArrayList<RejiCut>()
+    val knownBleDevices = CopyOnWriteArrayList<KnownBleDevice>()
+    private var rejiSessionStartMs: Long = System.currentTimeMillis()
+    private var rejiSessionEndMs: Long = 0L
+    private var rejiSessionDir: File? = null
+    private var rejiXmlFileName: String? = null
+
     var demoMode = false
     var tapFocusArmed = false
-    var hostIp = "0.0.0.0"
+    var hostIp = "127.0.0.1"
 
     var sliderSlotId: Int = configStore.loadSliderSlotId()
     val cameraNames: MutableMap<Int, String> = configStore.loadCameraNames()
@@ -118,7 +171,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
 
     var onStateChanged: (() -> Unit)? = null
     var onVuUpdated: ((Int) -> Unit)? = null
+    var onVuEvent: ((Int, Double, Double, Double) -> Unit)? = null
     var onLogUpdated: (() -> Unit)? = null
+    var onDumlEvent: ((DumlLogEntry) -> Unit)? = null
+    var onToast: ((String) -> Unit)? = null
     var onCaptureBitmapRequest: ((Int) -> Bitmap?)? = null
 
     val ble = DjiBleProvisioner(context)
@@ -170,17 +226,24 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                         if (sess?.ready == true) sess.setZoomSmooth(sCam.zoom)
                     }
                     val moving = abs(out.panNorm) > 0.002 || abs(out.tiltNorm) > 0.002
+                    val sendPan = if (motion.panLocked || !motion.ptzEnabled) 0.0 else out.panNorm
+                    val sendTilt = if (motion.tiltLocked || !motion.ptzEnabled) 0.0 else out.tiltNorm
+                    val sendMoving = abs(sendPan) > 0.002 || abs(sendTilt) > 0.002
                     if (sess?.ready == true) {
-                        if (moving) {
-                            sess.setJoystick(out.panNorm, out.tiltNorm)
+                        if (sendMoving) {
+                            sess.setJoystick(sendPan, sendTilt)
                             motionSentMoving = true
                         } else if (motionSentMoving) {
                             sess.setJoystick(0.0, 0.0)
                             motionSentMoving = false
                         }
                     } else if (!sCam.isRealHardware) {
-                        sCam.pan = wrap180(sCam.pan + out.panNorm * motion.panScaleDegSec * 0.05)
-                        sCam.tilt = (sCam.tilt + out.tiltNorm * motion.tiltScaleDegSec * 0.05).coerceIn(-45.0, 45.0)
+                        sCam.pan = wrap180(sCam.pan + sendPan * motion.panScaleDegSec * 0.05)
+                        sCam.tilt = (sCam.tilt + sendTilt * motion.tiltScaleDegSec * 0.05).coerceIn(-45.0, 45.0)
+                    }
+                    if (!moving && motionSentMoving && sess?.ready == true) {
+                        sess.setJoystick(0.0, 0.0)
+                        motionSentMoving = false
                     }
                 }
 
@@ -193,10 +256,14 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 if (simTick % 2 == 0) changed = true
             }
 
+            // Auto-Reji speech-pause camera switcher
+            if (stepAutoReji(0.05)) changed = true
+
             // 1 Hz simulation counters + demo VU
             if (simTick % 20 == 0) {
                 for (c in cameras) {
                     if (!c.online) continue
+                    if (c.tabletRecording) { c.tabletRecSeconds += 1; changed = true }
                     if (!c.isRealHardware) {
                         if (c.recording) { c.recSeconds += 1; changed = true }
                         if (c.activeTrack) {
@@ -210,6 +277,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                         c.audioPeak *= 0.75
                         if (c.audioLevel < 0.01) { c.audioLevel = 0.0; c.audioDb = -60.0 }
                         onVuUpdated?.invoke(c.id)
+                        onVuEvent?.invoke(c.id, c.audioLevel, c.audioPeak, c.audioDb)
                     }
                 }
             }
@@ -222,6 +290,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                         c.audioPeak = maxOf(c.audioLevel, c.audioPeak * 0.9)
                         c.audioDb = -54.0 + c.audioLevel * 54.0
                         onVuUpdated?.invoke(c.id)
+                        onVuEvent?.invoke(c.id, c.audioLevel, c.audioPeak, c.audioDb)
                     }
                 }
             }
@@ -232,6 +301,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     init {
+        val savedDir = configStore.loadString("recordingsDir", "")
+        if (savedDir.isNotBlank()) rtmp.setRecordingsDir(savedDir)
+        loadKnownBleDevices()
         for (c in cameras) {
             val savedName = cameraNames[c.id]?.trim()
             if (!savedName.isNullOrEmpty()) {
@@ -239,6 +311,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 c.slotLabel = savedName
                 c.name = savedName
             }
+            rtmp.ensureListener(c.id)
         }
         rtmp.listener = this
         ble.onDumlLog = { label, pkt -> log(null, "BLE", label, DumlCodec.formatHex(pkt)) }
@@ -276,12 +349,15 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun log(slotId: Int?, transport: String, label: String, hex: String = "") {
+        if (!dumlEnabled) return
+        val entry = DumlLogEntry(slotId = slotId, transport = transport, label = label, hex = hex)
         main.post {
-            dumlLog.add(0, DumlLogEntry(slotId = slotId, transport = transport, label = label, hex = hex))
+            dumlLog.add(0, entry)
             if (dumlLog.size > 60) {
                 while (dumlLog.size > 60) dumlLog.removeAt(dumlLog.size - 1)
             }
             onLogUpdated?.invoke()
+            onDumlEvent?.invoke(entry)
         }
     }
 
@@ -506,16 +582,30 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun setSpeakerPreset(slotKey: String) {
+        setSpeakerPreset(slotKey, null, null, null, null)
+    }
+
+    fun setSpeakerPreset(
+        slotKey: String,
+        panOverride: Double? = null,
+        tiltOverride: Double? = null,
+        zoomOverride: Double? = null,
+        thumbnailDataUrl: String? = null
+    ) {
         CrashReporter.crumb("setSpeakerPreset($slotKey)")
         val key = if (slotKey.uppercase() in listOf("A", "B", "C", "D")) slotKey.uppercase() else "A"
         val cam2 = camera(2) ?: return
-        val liveBmp = onCaptureBitmapRequest?.invoke(2) ?: renderFallbackSnapshot(cam2)
-        val thumbPath = configStore.saveSpeakerThumbnail(key, liveBmp) ?: speakerPresets[key]?.thumbnailPath
+        val thumbPath = if (!thumbnailDataUrl.isNullOrBlank() && thumbnailDataUrl.startsWith("data:image/")) {
+            configStore.saveSpeakerThumbnailDataUrl(key, thumbnailDataUrl) ?: speakerPresets[key]?.thumbnailPath
+        } else {
+            val liveBmp = onCaptureBitmapRequest?.invoke(2) ?: renderFallbackSnapshot(cam2)
+            configStore.saveSpeakerThumbnail(key, liveBmp) ?: speakerPresets[key]?.thumbnailPath
+        }
         val preset = SpeakerPreset(
             key = key,
-            pan = round(cam2.pan * 10.0) / 10.0,
-            tilt = round(cam2.tilt * 10.0) / 10.0,
-            zoom = round(cam2.zoom * 10.0) / 10.0,
+            pan = round((panOverride ?: cam2.pan) * 10.0) / 10.0,
+            tilt = round((tiltOverride ?: cam2.tilt) * 10.0) / 10.0,
+            zoom = round((zoomOverride ?: cam2.zoom) * 10.0) / 10.0,
             saved = true,
             thumbnailPath = thumbPath
         )
@@ -533,17 +623,25 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         val cam2 = camera(2) ?: return
         activeSpeakerPreset = key
         if (cam2.online) {
+            val targetPan = if (takipLockPan) cam2.pan else preset.pan
+            val targetTilt = if (takipLockTilt) cam2.tilt else preset.tilt
             val prevZoom = cam2.zoom
             cam2.zoom = preset.zoom
             if (cam2.isRealHardware) {
-                udpSessions[2]?.goToPreset(preset.pan, preset.tilt)
+                udpSessions[2]?.goToPreset(targetPan, targetTilt)
                 udpSessions[2]?.setZoom(preset.zoom, prevZoom)
             } else {
-                cam2.pan = preset.pan
-                cam2.tilt = preset.tilt
+                cam2.pan = targetPan
+                cam2.tilt = targetTilt
             }
         }
         log(2, "CAM2:PRESET", "Cam 2 -> Konusmaci $key (${preset.pan}° / ${preset.tilt}° / ${preset.zoom}x)")
+        onStateChanged?.invoke()
+    }
+
+    fun setTakipLock(pan: Boolean? = null, tilt: Boolean? = null) {
+        if (pan != null) takipLockPan = pan
+        if (tilt != null) takipLockTilt = tilt
         onStateChanged?.invoke()
     }
 
@@ -939,6 +1037,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             ensureUdpSession(slotId, peerIp)
         }
         c.streaming = active
+        if (active && !c.online) c.online = true
         if (width > 0 && height > 0) {
             c.videoWidth = width
             c.videoHeight = height
@@ -964,9 +1063,537 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             it.lastAudioAtMs = System.currentTimeMillis()
         }
         onVuUpdated?.invoke(slotId)
+        onVuEvent?.invoke(slotId, level, peak, db)
     }
 
     override fun onRtmpLog(slotId: Int, message: String) {
         log(slotId, "RTMP", message)
+    }
+
+    // MARK: - Unified 7-Screen Extensions (ISO, Reji XML, Auto-Reji, PowerSave, MAC Slots, Snapshot JSON)
+
+    fun selectCamera(slotId: Int, fromAutoReji: Boolean = false) {
+        if (slotId in 1..4 && selectedCameraId != slotId) {
+            selectedCameraId = slotId
+            rejiCuts.add(RejiCut(slotId, System.currentTimeMillis()))
+            if (autoRejiEnabled) {
+                autoRejiHoldElapsedSec = 0.0
+                autoRejiSilenceAccMs = 0L
+                autoRejiPhase = if (onlineAutoRejiIds().size >= 2) "holding" else "waiting_cams"
+            }
+            if (fromAutoReji) log(slotId, "AUTO-REJİ", "Otomatik Geçiş -> K$slotId")
+            onStateChanged?.invoke()
+        }
+    }
+
+    fun setCameraPowerSave(enabled: Boolean) {
+        cameraPowerSave = enabled
+        for (c in cameras) {
+            if (c.online && c.isRealHardware) {
+                udpSessions[c.id]?.setGimbalSuspend(enabled)
+            }
+        }
+        log(null, "STUDIO", if (enabled) "Güç Tasarrufu AÇIK (OLED uyku)" else "Güç Tasarrufu KAPALI")
+        onStateChanged?.invoke()
+    }
+
+    fun setFormatAndQuality(screenFormatArg: String? = null, qualityTierArg: String? = null) {
+        if (screenFormatArg == "9:16" || screenFormatArg == "16:9") {
+            screenFormat = screenFormatArg
+        }
+        if (!qualityTierArg.isNullOrBlank()) {
+            qualityTier = qualityTierArg
+            streamBitrateKbps = bitrateForTier(qualityTierArg)
+            streamResolution = resForTier(qualityTierArg)
+        }
+        val resKey = if (screenFormat == "9:16") "3k_9_16" else "4k_16_9"
+        for (c in cameras) {
+            c.settings.resolutionKey = resKey
+            if (c.online && c.isRealHardware) {
+                udpSessions[c.id]?.setVideoFormat(resKey, syncedFps)
+            }
+        }
+        saveStudioPrefs()
+        log(null, "STUDIO", "Format/Kalite -> $screenFormat • ISO $streamResolution ${streamBitrateKbps / 1000} MB")
+        onStateChanged?.invoke()
+    }
+
+    fun setAutoReji(enabled: Boolean? = null, targetSec: Int? = null, maxHoldSec: Int? = null) {
+        val prev = autoRejiEnabled
+        if (enabled != null) autoRejiEnabled = enabled
+        if (targetSec != null) autoRejiTargetSec = targetSec.coerceIn(2, 60)
+        if (maxHoldSec != null) autoRejiMaxHoldSec = maxHoldSec.coerceIn(autoRejiTargetSec + 1, 90)
+        if (autoRejiEnabled && !prev) {
+            autoRejiHoldElapsedSec = 0.0
+            autoRejiSilenceAccMs = 0L
+            autoRejiBag.clear()
+            autoRejiPhase = if (onlineAutoRejiIds().size >= 2) "holding" else "waiting_cams"
+            log(null, "AUTO-REJİ", "Otomatik Reji AÇIK (${autoRejiTargetSec}s hedef)")
+        } else if (!autoRejiEnabled && prev) {
+            autoRejiHoldElapsedSec = 0.0
+            autoRejiSilenceAccMs = 0L
+            autoRejiPhase = "idle"
+            log(null, "AUTO-REJİ", "Otomatik Reji KAPALI")
+        }
+        onStateChanged?.invoke()
+    }
+
+    private fun onlineAutoRejiIds(): List<Int> = cameras.filter { it.online }.map { it.id }
+
+    private fun stepAutoReji(dt: Double): Boolean {
+        if (!autoRejiEnabled) return false
+        val onlineIds = onlineAutoRejiIds()
+        if (onlineIds.size < 2) {
+            val ch = autoRejiPhase != "waiting_cams"
+            autoRejiPhase = "waiting_cams"
+            autoRejiHoldElapsedSec = 0.0
+            autoRejiSilenceAccMs = 0L
+            return ch
+        }
+        val prevPhase = autoRejiPhase
+        val prevSecInt = (autoRejiHoldElapsedSec * 2.0).toInt()
+        autoRejiHoldElapsedSec += dt
+        if (autoRejiHoldElapsedSec < autoRejiTargetSec) {
+            autoRejiPhase = "holding"
+            autoRejiSilenceAccMs = 0L
+            return prevPhase != autoRejiPhase || prevSecInt != (autoRejiHoldElapsedSec * 2.0).toInt()
+        }
+        val activeCam = camera(selectedCameraId)
+        val speechDb = activeCam?.audioDb ?: -60.0
+        if (speechDb <= autoRejiSilenceDb) autoRejiSilenceAccMs += (dt * 1000.0).toLong() else autoRejiSilenceAccMs = 0L
+        if (autoRejiSilenceAccMs >= autoRejiMinPauseMs || autoRejiHoldElapsedSec >= autoRejiMaxHoldSec) {
+            val candidates = onlineIds.filter { it != selectedCameraId }
+            var bag = autoRejiBag.filter { it in candidates }.toMutableList()
+            if (bag.isEmpty()) bag = candidates.shuffled().toMutableList()
+            val nextId = bag.removeAt(0)
+            autoRejiBag.clear()
+            autoRejiBag.addAll(bag)
+            selectCamera(nextId, fromAutoReji = true)
+            return true
+        }
+        autoRejiPhase = "armed_pause"
+        return prevPhase != "armed_pause" || prevSecInt != (autoRejiHoldElapsedSec * 2.0).toInt()
+    }
+
+    fun togglePcRecordAll() {
+        val online = cameras.filter { it.online }
+        if (online.isEmpty()) return
+        val anyIso = online.any { it.tabletRecording }
+        if (!anyIso) {
+            val stamp = SimpleDateFormat("yyyy_MM_dd_HHmm", Locale.US).format(Date())
+            val sessName = "iso_kayit_$stamp"
+            val sessDir = File(rtmp.recordingsDir, sessName).apply { mkdirs() }
+            rejiSessionDir = sessDir
+            rejiSessionStartMs = System.currentTimeMillis()
+            rejiSessionEndMs = 0L
+            rejiXmlFileName = "reji_$stamp.xml"
+            rejiCuts.clear()
+            rejiCuts.add(RejiCut(selectedCameraId, rejiSessionStartMs))
+            rejiMarkers.clear()
+            lastSessionName = sessName
+            saveStudioPrefs()
+            for (c in online) {
+                rtmp.startLocalRecording(c.id, "K${c.id}_${c.name}", sessDir) { file ->
+                    c.tabletRecording = (file != null)
+                    c.tabletRecBytes = 0L
+                    c.tabletRecSeconds = 0
+                    onStateChanged?.invoke()
+                }
+            }
+            log(null, "ISO-REC", "ISO Oturumu baslatildi: $sessName")
+        } else {
+            rejiSessionEndMs = System.currentTimeMillis()
+            for (c in online) {
+                if (c.tabletRecording) {
+                    rtmp.stopLocalRecording(c.id) {
+                        c.tabletRecording = false
+                        onStateChanged?.invoke()
+                    }
+                }
+            }
+            exportRejiXml(rejiSessionDir?.absolutePath)
+            log(null, "ISO-REC", "ISO Kayit & Reji XML kaydedildi: ${lastSessionName ?: ""}")
+        }
+        onStateChanged?.invoke()
+    }
+
+    fun addRejiMarker(label: String = "Marker", note: String = "", cameraId: Int? = null): RejiMarker {
+        val cid = cameraId ?: selectedCameraId
+        val m = RejiMarker(UUID.randomUUID().toString(), label, note, cid, System.currentTimeMillis())
+        rejiMarkers.add(m)
+        onStateChanged?.invoke()
+        return m
+    }
+
+    fun exportRejiXml(targetDirPath: String? = null): JSONObject {
+        val dir = if (!targetDirPath.isNullOrBlank()) File(targetDirPath) else (rejiSessionDir ?: rtmp.recordingsDir)
+        dir.mkdirs()
+        val fileName = rejiXmlFileName ?: "reji_${SimpleDateFormat("yyyy_MM_dd_HHmm", Locale.US).format(Date())}.xml"
+        val outFile = File(dir, fileName)
+        val fps = syncedFps
+        val w = if (screenFormat == "9:16") 1080 else 1920
+        val h = if (screenFormat == "9:16") 1920 else 1080
+        val startMs = rejiSessionStartMs
+        val endMs = if (rejiSessionEndMs > startMs) rejiSessionEndMs else System.currentTimeMillis()
+        val totalFrames = maxOf(fps * 5L, ((endMs - startMs) * fps) / 1000L)
+        val sb = StringBuilder()
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n<xmeml version=\"4\">\n<sequence id=\"quad-reji\">\n")
+        sb.append("<name>${lastSessionName ?: "PocketQuadReji"}</name>\n")
+        sb.append("<duration>$totalFrames</duration>\n<rate><timebase>$fps</timebase><ntsc>FALSE</ntsc></rate>\n")
+        sb.append("<media><video><format><samplecharacteristics><width>$w</width><height>$h</height></samplecharacteristics></format>\n<track>\n")
+        val cuts = if (rejiCuts.isEmpty()) listOf(RejiCut(selectedCameraId, startMs)) else rejiCuts.toList()
+        for (i in cuts.indices) {
+            val cut = cuts[i]
+            val nextAt = if (i + 1 < cuts.size) cuts[i + 1].atMs else endMs
+            val sF = maxOf(0L, ((cut.atMs - startMs) * fps) / 1000L)
+            val eF = maxOf(sF + 1L, ((nextAt - startMs) * fps) / 1000L)
+            sb.append("<clipitem id=\"cut-$i\"><name>K${cut.cameraId}</name><start>$sF</start><end>$eF</end><in>$sF</in><out>$eF</out></clipitem>\n")
+        }
+        sb.append("</track></video></media>\n")
+        for (m in rejiMarkers) {
+            val f = maxOf(0L, ((m.atMs - startMs) * fps) / 1000L)
+            sb.append("<marker><name>${m.label}</name><comment>${m.note}</comment><in>$f</in><out>$f</out></marker>\n")
+        }
+        sb.append("</sequence>\n</xmeml>\n")
+        outFile.writeText(sb.toString())
+        return JSONObject().apply {
+            put("ok", true)
+            put("filePath", outFile.absolutePath)
+            put("fileName", fileName)
+        }
+    }
+
+    fun syncCameraSettingsFrom(sourceCamId: Int): Boolean {
+        val src = camera(sourceCamId) ?: return false
+        val s = src.settings
+        for (c in cameras) {
+            if (c.id == src.id) continue
+            c.settings.shootingMode = s.shootingMode
+            c.settings.resolutionKey = s.resolutionKey
+            c.settings.fps = s.fps
+            c.settings.exposureMode = s.exposureMode
+            c.settings.shutterDenom = s.shutterDenom
+            c.settings.manualIso = s.manualIso
+            c.settings.isoMax = s.isoMax
+            c.settings.evLabel = s.evLabel
+            c.settings.wbMode = s.wbMode
+            c.settings.wbKelvin = s.wbKelvin
+            c.settings.colorProfile = s.colorProfile
+            c.settings.audioChannel = s.audioChannel
+            if (c.online && c.isRealHardware) {
+                udpSessions[c.id]?.let { sess ->
+                    sess.setShootingMode(s.shootingMode)
+                    sess.setVideoFormat(s.resolutionKey, s.fps)
+                    sess.setExposureMode(s.exposureMode)
+                    sess.setWhiteBalance(s.wbMode, s.wbKelvin)
+                    sess.setColorProfile(s.colorProfile)
+                    sess.setAudioChannel(s.audioChannel)
+                }
+            }
+        }
+        onStateChanged?.invoke()
+        return true
+    }
+
+    fun markBleScanResult(found: List<DiscoveredBleCamera>) {
+        for (d in found) {
+            val mac = d.address.uppercase()
+            val ex = knownBleDevices.firstOrNull { it.mac.equals(mac, ignoreCase = true) }
+            if (ex != null) {
+                ex.name = d.name
+                ex.model = d.model
+                ex.rssi = d.rssi
+                if (ex.status == "offline") ex.status = "ready"
+            } else {
+                knownBleDevices.add(KnownBleDevice(id = mac, name = d.name, model = d.model, mac = mac, rssi = d.rssi, status = "ready"))
+            }
+        }
+        persistKnownBleDevices()
+        onStateChanged?.invoke()
+    }
+
+    fun setKnownDeviceSlot(mac: String?, slotId: Int?): Boolean {
+        val cleanMac = mac?.trim()?.uppercase() ?: return false
+        if (cleanMac.isBlank()) return false
+        for (d in knownBleDevices) {
+            if (slotId != null && d.assignedSlot == slotId && !d.mac.equals(cleanMac, ignoreCase = true)) {
+                d.assignedSlot = null
+            }
+        }
+        val target = knownBleDevices.firstOrNull { it.mac.equals(cleanMac, ignoreCase = true) }
+        if (target != null) {
+            target.assignedSlot = slotId
+        } else {
+            knownBleDevices.add(KnownBleDevice(id = cleanMac, name = "OsmoPocket3", model = "P3", mac = cleanMac, assignedSlot = slotId))
+        }
+        persistKnownBleDevices()
+        onStateChanged?.invoke()
+        return true
+    }
+
+    fun slotForMac(mac: String?): Int? {
+        if (mac.isNullOrBlank()) return null
+        return knownBleDevices.firstOrNull { it.mac.equals(mac, ignoreCase = true) }?.assignedSlot
+    }
+
+    private fun loadKnownBleDevices() {
+        try {
+            val arr = JSONArray(configStore.loadKnownBleDevicesJson())
+            knownBleDevices.clear()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val mac = o.optString("mac", "").uppercase()
+                if (mac.isBlank()) continue
+                val slot = if (o.has("assignedSlot") && !o.isNull("assignedSlot")) o.optInt("assignedSlot") else null
+                knownBleDevices.add(
+                    KnownBleDevice(
+                        id = o.optString("id", mac),
+                        name = o.optString("name", "OsmoPocket3"),
+                        model = o.optString("model", "P3"),
+                        mac = mac,
+                        rssi = o.optInt("rssi", -65),
+                        status = "offline",
+                        assignedSlot = slot
+                    )
+                )
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun persistKnownBleDevices() {
+        val arr = JSONArray()
+        for (d in knownBleDevices) {
+            arr.put(JSONObject().apply {
+                put("id", d.id)
+                put("name", d.name)
+                put("model", d.model)
+                put("mac", d.mac)
+                put("rssi", d.rssi)
+                put("assignedSlot", d.assignedSlot ?: JSONObject.NULL)
+            })
+        }
+        configStore.saveKnownBleDevicesJson(arr.toString())
+    }
+
+    fun saveStudioPrefs() {
+        configStore.saveStudioPrefs(ssid, syncedFps, screenFormat, qualityTier, dumlEnabled, rtmp.recordingsDir.absolutePath, lastSessionName)
+    }
+
+    fun resetSystem() {
+        for (c in cameras) {
+            if (c.online) disconnectCamera(c.id)
+        }
+        demoMode = false
+        cameraPowerSave = false
+        sliderBle.disconnect()
+        onStateChanged?.invoke()
+    }
+
+    fun lookupIpByMac(mac: String?): String? {
+        if (mac.isNullOrBlank()) return null
+        val norm = mac.lowercase().replace(":", "").replace("-", "")
+        return try {
+            val lines = File("/proc/net/arp").readLines()
+            for (line in lines) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 4) {
+                    val lineMac = parts[3].lowercase().replace(":", "").replace("-", "")
+                    if (lineMac == norm || (norm.length >= 8 && lineMac.startsWith(norm.take(8)))) {
+                        return parts[0]
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun toSnapshotJson(): JSONObject {
+        val root = JSONObject()
+        root.put("ssid", ssid)
+        root.put("hostIp", hostIp)
+        root.put("liveCount", liveCount)
+        root.put("totalSlots", cameras.size)
+        root.put("demoMode", demoMode)
+        root.put("selectedCameraId", selectedCameraId)
+        root.put("soloCameraId", soloCameraId ?: JSONObject.NULL)
+        root.put("syncAllControl", syncAllControl)
+        root.put("syncedFps", syncedFps)
+        root.put("screenFormat", screenFormat)
+        root.put("qualityTier", qualityTier)
+        root.put("streamBitrateKbps", streamBitrateKbps)
+        root.put("streamResolution", streamResolution)
+        root.put("dumlEnabled", dumlEnabled)
+        root.put("cameraPowerSave", cameraPowerSave)
+        root.put("lockPattern", JSONArray(lockPattern))
+        root.put("lastSessionName", lastSessionName ?: JSONObject.NULL)
+        root.put("rejiMarkersCount", rejiMarkers.size)
+        root.put("autoReji", JSONObject().apply {
+            put("enabled", autoRejiEnabled)
+            put("targetSec", autoRejiTargetSec)
+            put("maxHoldSec", autoRejiMaxHoldSec)
+            put("silenceDb", autoRejiSilenceDb)
+            put("holdElapsedSec", round(autoRejiHoldElapsedSec * 10.0) / 10.0)
+            put("phase", autoRejiPhase)
+        })
+        root.put("anyRecording", anyRecording)
+        root.put("anyPcRecording", cameras.any { it.online && it.tabletRecording })
+        root.put("recordingsDir", rtmp.recordingsDir.absolutePath)
+
+        val camArr = JSONArray()
+        for (c in cameras) {
+            val co = JSONObject()
+            co.put("id", c.id)
+            co.put("slotLabel", c.slotLabel)
+            co.put("name", c.name)
+            co.put("customName", c.customName ?: JSONObject.NULL)
+            co.put("deviceName", c.deviceName ?: JSONObject.NULL)
+            co.put("model", c.model)
+            co.put("driver", if (c.isRealHardware) "dji_wifi" else "simulator")
+            co.put("online", c.online)
+            co.put("streaming", c.streaming)
+            co.put("mac", c.mac ?: JSONObject.NULL)
+            co.put("rssi", c.rssi ?: JSONObject.NULL)
+            co.put("ip", c.ip ?: JSONObject.NULL)
+            co.put("rtmpUrl", c.rtmpUrl ?: JSONObject.NULL)
+            co.put("pan", c.pan)
+            co.put("tilt", c.tilt)
+            co.put("roll", c.roll)
+            co.put("zoom", c.zoom)
+            co.put("targetFps", c.targetFps)
+            co.put("liveFps", c.liveFps)
+            co.put("battery", c.battery)
+            co.put("recording", c.recording)
+            co.put("recSeconds", c.recSeconds)
+            co.put("pcRecording", c.tabletRecording)
+            co.put("pcBytes", c.tabletRecBytes)
+            co.put("pcSeconds", c.tabletRecSeconds)
+            co.put("orientation", c.orientation.label)
+            co.put("activeTrack", c.activeTrack)
+            co.put("trackBox", JSONObject().apply {
+                put("x", c.trackBox.x); put("y", c.trackBox.y); put("w", c.trackBox.w); put("h", c.trackBox.h)
+            })
+            co.put("focusMode", c.focusMode.label)
+            co.put("afTrackMode", c.afTrackMode.label)
+            co.put("audioLevel", c.audioLevel)
+            co.put("audioPeak", c.audioPeak)
+            co.put("audioDb", c.audioDb)
+            co.put("audioMonitored", c.audioMonitored)
+            co.put("udpDiag", JSONObject().apply { put("ready", udpSessions[c.id]?.ready == true) })
+            co.put("settings", JSONObject().apply {
+                put("shootingMode", c.settings.shootingMode)
+                put("resolutionKey", c.settings.resolutionKey)
+                put("fps", c.settings.fps)
+                put("exposureMode", c.settings.exposureMode)
+                put("shutterDenom", c.settings.shutterDenom)
+                put("manualIso", c.settings.manualIso)
+                put("isoMax", c.settings.isoMax)
+                put("evLabel", c.settings.evLabel)
+                put("wbMode", c.settings.wbMode)
+                put("wbKelvin", c.settings.wbKelvin)
+                put("colorProfile", c.settings.colorProfile)
+                put("audioChannel", c.settings.audioChannel)
+            })
+            camArr.put(co)
+        }
+        root.put("cameras", camArr)
+
+        val knownArr = JSONArray()
+        for (d in knownBleDevices) {
+            val matchedCam = cameras.firstOrNull { !it.mac.isNullOrBlank() && it.mac.equals(d.mac, ignoreCase = true) }
+            val slot = matchedCam?.id ?: d.assignedSlot
+            val stStr = if (matchedCam?.online == true) {
+                if (matchedCam.streaming) "streaming" else "connected"
+            } else d.status
+            knownArr.put(JSONObject().apply {
+                put("id", d.id); put("name", d.name); put("model", d.model); put("mac", d.mac)
+                put("rssi", d.rssi); put("status", stStr); put("assignedSlot", slot ?: JSONObject.NULL)
+                put("slotId", slot ?: JSONObject.NULL)
+                put("online", matchedCam?.online == true)
+                put("streaming", matchedCam?.streaming == true)
+                put("ip", matchedCam?.ip ?: (d.ip ?: JSONObject.NULL))
+            })
+        }
+        root.put("knownBleDevices", knownArr)
+
+        root.put("sliderSlotId", sliderSlotId)
+        root.put("activeSpeakerPreset", activeSpeakerPreset ?: JSONObject.NULL)
+        root.put("takipLock", JSONObject().apply { put("pan", takipLockPan); put("tilt", takipLockTilt) })
+
+        val spObj = JSONObject()
+        for ((k, p) in speakerPresets) {
+            spObj.put(k, JSONObject().apply {
+                put("label", p.key); put("pan", p.pan); put("tilt", p.tilt); put("zoom", p.zoom); put("saved", p.saved)
+                put("thumbnail", configStore.loadSpeakerThumbnailDataUrl(p.thumbnailPath) ?: JSONObject.NULL)
+            })
+        }
+        root.put("speakerPresets", spObj)
+
+        root.put("motion", JSONObject().apply {
+            put("phase", motion.phase); put("progress", motion.progress); put("elapsedSec", motion.elapsedSec)
+            put("durationSec", motion.durationSec); put("easing", motion.easing); put("loopMode", motion.loopMode)
+            put("ptzEnabled", motion.ptzEnabled); put("panLocked", motion.panLocked); put("tiltLocked", motion.tiltLocked)
+            put("gotoLabel", motion.gotoLabel)
+            put("pointA", JSONObject().apply {
+                put("pan", motion.pointA.pan); put("tilt", motion.pointA.tilt); put("zoom", motion.pointA.zoom); put("slideCm", motion.pointA.slideCm)
+            })
+            put("pointB", JSONObject().apply {
+                put("pan", motion.pointB.pan); put("tilt", motion.pointB.tilt); put("zoom", motion.pointB.zoom); put("slideCm", motion.pointB.slideCm)
+            })
+        })
+
+        val ss = sliderBle.state
+        root.put("slider", JSONObject().apply {
+            put("connected", ss.connected)
+            put("driver", if (!ss.isSimulator && ss.connected) "real" else "sim")
+            put("name", ss.name)
+            put("mac", ss.mac ?: JSONObject.NULL)
+            put("battery", ss.battery)
+            put("moving", ss.moving)
+            put("slideCm", ss.slideCm)
+            put("positionCm", ss.slideCm)
+            put("railLengthCm", ss.railLengthCm)
+            put("syncWithMotion", ss.syncWithMotion)
+            put("reconnecting", ss.reconnecting)
+            put("reconnectAttempt", ss.reconnectAttempt)
+            val sArr = JSONArray()
+            for (sd in ss.scanned) {
+                sArr.put(JSONObject().apply {
+                    put("name", sd.name); put("id", sd.mac); put("mac", sd.mac); put("rssi", sd.rssi)
+                })
+            }
+            put("scannedDevices", sArr)
+        })
+
+        val logArr = JSONArray()
+        for (e in dumlLog.take(40)) {
+            logArr.put(JSONObject().apply {
+                put("ts", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date(e.tsMs)))
+                put("slotId", e.slotId ?: "-")
+                put("transport", e.transport)
+                put("label", e.label)
+                put("hex", e.hex)
+            })
+        }
+        root.put("dumlLog", logArr)
+        return root
+    }
+
+    companion object {
+        fun bitrateForTier(tier: String): Int = when (tier) {
+            "480p_2m" -> 2000
+            "720p_3m" -> 3000
+            "720p_4m" -> 4000
+            "1080p_6m" -> 6000
+            "1080p_10m" -> 10000
+            else -> 8000
+        }
+
+        fun resForTier(tier: String): String = when {
+            tier.startsWith("480p") -> "480p"
+            tier.startsWith("720p") -> "720p"
+            else -> "1080p"
+        }
     }
 }

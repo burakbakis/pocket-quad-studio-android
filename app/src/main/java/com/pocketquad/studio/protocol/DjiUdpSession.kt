@@ -12,6 +12,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.random.Random
@@ -82,7 +83,11 @@ class DjiUdpSession(
         val tilt: Double,
         val startedAtMs: Long,
         var lastProgressAtMs: Long,
-        var bestDist: Double
+        var yawCheckAtMs: Long,
+        var yawCheckDeg: Double,
+        var forceYawSign: Int = 0,
+        var reversedYaw: Boolean = false,
+        var bestDist: Double = 999.0
     )
 
     @Volatile private var presetTarget: PresetSlew? = null
@@ -319,8 +324,31 @@ class DjiUdpSession(
         joyTilt = 0.0
         joyNeedsNeutral = false
         val now = System.currentTimeMillis()
-        presetTarget = PresetSlew(panDeg, tiltDeg, now, now, 999.0)
-        log(String.format("Preset slew -> PAN %.1f° TILT %.1f°", panDeg, tiltDeg))
+        var normPan = ((panDeg + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+        if (normPan == -180.0 && panDeg > 0.0) normPan = 180.0
+        presetTarget = PresetSlew(
+            pan = normPan,
+            tilt = tiltDeg,
+            startedAtMs = now,
+            lastProgressAtMs = now,
+            yawCheckAtMs = now,
+            yawCheckDeg = latestYaw,
+            forceYawSign = 0,
+            reversedYaw = false,
+            bestDist = 999.0
+        )
+        log(String.format("Preset slew -> PAN %.1f° TILT %.1f°", normPan, tiltDeg))
+    }
+
+    fun setGimbalSuspend(suspend: Boolean) {
+        runIo {
+            sendDuml(
+                0x04, 0x0D,
+                byteArrayOf(if (suspend) 0xF2.toByte() else 0xB5.toByte(), if (suspend) 0x7E else 0x2A),
+                0x04, 0, 2,
+                if (suspend) "Gimbal Power-Save Suspend" else "Gimbal Wake Resume"
+            )
+        }
     }
 
     fun setRecording(start: Boolean) {
@@ -529,24 +557,56 @@ class DjiUdpSession(
 
         val target = presetTarget
         if (target != null) {
-            var yawErr = target.pan - latestYaw
-            if (yawErr > 180) yawErr -= 360
-            if (yawErr < -180) yawErr += 360
+            var shortErr = target.pan - latestYaw
+            if (shortErr > 180.0) shortErr -= 360.0
+            if (shortErr < -180.0) shortErr += 360.0
+
+            var yawErr = shortErr
+            if (target.forceYawSign != 0) {
+                if (abs(shortErr) <= 22.0) {
+                    target.forceYawSign = 0
+                } else {
+                    val posErr = ((target.pan - latestYaw) % 360.0 + 360.0) % 360.0
+                    yawErr = if (target.forceYawSign > 0) posErr else (posErr - 360.0)
+                }
+            }
+
             val pitchErr = target.tilt - latestPitch
             val dist = hypot(yawErr, pitchErr)
             if (dist < target.bestDist - 0.6) {
                 target.bestDist = dist
                 target.lastProgressAtMs = now
             }
+
+            var dYaw = abs(latestYaw - target.yawCheckDeg)
+            if (dYaw > 180.0) dYaw = 360.0 - dYaw
+            if (dYaw >= 1.8 || abs(yawErr) <= 6.0) {
+                target.yawCheckDeg = latestYaw
+                target.yawCheckAtMs = now
+            } else if (!target.reversedYaw && now - target.yawCheckAtMs >= 350L) {
+                target.reversedYaw = true
+                target.forceYawSign = if (yawErr >= 0.0) -1 else 1
+                target.yawCheckDeg = latestYaw
+                target.yawCheckAtMs = now
+                target.lastProgressAtMs = now
+                target.bestDist = 999.0
+                log(String.format("Preset sert durus @ %.1f° -> ters acik yone donuluyor", latestYaw))
+                sendJoystickValues(0.0, 0.0)
+                return
+            }
+
+            val arrived = abs(yawErr) < 1.1 && abs(pitchErr) < 1.1
             val elapsed = now - target.startedAtMs
-            val stalled = (now - target.lastProgressAtMs) > 1500L
-            if ((abs(yawErr) < 1.2 && abs(pitchErr) < 1.2) || elapsed > 4500L || stalled) {
+            val stalled = (target.reversedYaw || abs(yawErr) <= 6.0) && (now - target.lastProgressAtMs) > 1800L
+            if (arrived || elapsed > 10500L || stalled) {
                 presetTarget = null
                 sendJoystickValues(0.0, 0.0)
             } else {
-                val pNorm = if (abs(yawErr) < 1.2) 0.0 else (yawErr / 18.0).coerceIn(-0.8, 0.8)
-                val tNorm = if (abs(pitchErr) < 1.2) 0.0 else (pitchErr / 15.0).coerceIn(-0.8, 0.8)
-                sendJoystickValues(pNorm, tNorm)
+                val pMag = if (abs(yawErr) >= 12.0) 1.0 else maxOf(0.10, (abs(yawErr) / 12.0).pow(1.35))
+                val tMag = if (abs(pitchErr) >= 8.0) 1.0 else maxOf(0.10, (abs(pitchErr) / 8.0).pow(1.35))
+                val pNorm = if (abs(yawErr) < 1.1) 0.0 else sign(yawErr) * pMag
+                val tNorm = if (abs(pitchErr) < 1.1) 0.0 else sign(pitchErr) * tMag
+                sendJoystickValues(pNorm, tNorm, maxSpan = 523)
             }
             return
         }
@@ -560,16 +620,17 @@ class DjiUdpSession(
         }
     }
 
-    private fun mapStick(n: Double): Int {
+    private fun mapStick(n: Double, maxSpan: Int = 303): Int {
         val c = n.coerceIn(-1.0, 1.0)
-        if (abs(c) <= 0.002) return 1024
-        val offset = 14.0 + abs(c) * 316.0
+        if (abs(c) <= 0.005) return 1024
+        val span = maxSpan.coerceIn(50, 523).toDouble()
+        val offset = 27.0 + abs(c) * span
         return (1024.0 + sign(c) * offset).roundToInt().coerceIn(474, 1574)
     }
 
-    private fun sendJoystickValues(panNorm: Double, tiltNorm: Double) {
-        val pitchVal = mapStick(tiltNorm)
-        val yawVal = mapStick(panNorm)
+    private fun sendJoystickValues(panNorm: Double, tiltNorm: Double, maxSpan: Int = 303) {
+        val pitchVal = mapStick(tiltNorm, maxSpan)
+        val yawVal = mapStick(panNorm, maxSpan)
         val p = byteArrayOf(0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x80.toByte(), 0x22, 0x00)
         DumlCodec.writeU16LE(p, 0, pitchVal)
         DumlCodec.writeU16LE(p, 4, yawVal)

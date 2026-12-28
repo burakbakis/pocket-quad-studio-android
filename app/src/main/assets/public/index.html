@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Quad Studio Combo — KÖK &amp; PSD Arayüz</title>
+  <script>
+    try {
+      if (
+        (sessionStorage.getItem('pqs_intro_seen_v1') === '1' || location.search.indexOf('nointro=1') >= 0) &&
+        location.search.indexOf('intro=1') < 0
+      ) {
+        document.documentElement.classList.add('pqs-skip-intro');
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/psd_ui.css?v=20261225b" />
+  <link rel="stylesheet" href="/screens_ui.css?v=20261225b" />
+  <link rel="stylesheet" href="/vkb.css?v=20261225b" />
+</head>
+<body>
+  <main class="psd-viewport">
+    <div class="psd-stage" id="psdStage">
+      <!-- Live Unified Top Header (visible on all 7 screens) -->
+      <header class="studio-header" id="studioHeader">
+        <div class="brand-block">
+          <span class="brand-main">QUAD STUDIO</span>
+          <span class="brand-accent">COMBO</span>
+        </div>
+
+        <!-- Language Flag Selector (between COMBO and KÖK) -->
+        <div class="lang-picker-wrap" id="langPickerWrap">
+          <button
+            type="button"
+            class="lang-flag-btn"
+            id="langTriggerBtn"
+            title="Dil Seçimi / Language"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <span class="flag-svg-slot" id="langActiveFlagSvg">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="24" rx="2" fill="#E30A17"/>
+                <circle cx="14.5" cy="12" r="6" fill="#FFFFFF"/>
+                <circle cx="16" cy="12" r="4.8" fill="#E30A17"/>
+                <polygon points="21.5,12 24.4,10.9 22.6,13.4 22.6,10.6 24.4,13.1" fill="#FFFFFF"/>
+              </svg>
+            </span>
+            <span class="lang-caret" aria-hidden="true">▾</span>
+          </button>
+
+          <div class="lang-popover hidden" id="langPopover" role="menu" aria-label="Dil Seçimi">
+            <button type="button" class="lang-opt active" data-lang="tr" role="menuitemradio" aria-checked="true">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="24" rx="2" fill="#E30A17"/>
+                <circle cx="14.5" cy="12" r="6" fill="#FFFFFF"/>
+                <circle cx="16" cy="12" r="4.8" fill="#E30A17"/>
+                <polygon points="20.4,12 24.5,10.7 22,14.1 22,9.9 24.5,13.3" fill="#FFFFFF"/>
+              </svg>
+              <span class="lang-name">Türkçe</span>
+              <span class="lang-code">TR</span>
+            </button>
+            <button type="button" class="lang-opt" data-lang="en" role="menuitemradio" aria-checked="false">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="24" rx="2" fill="#012169"/>
+                <path d="M0,0 L36,24 M36,0 L0,24" stroke="#FFFFFF" stroke-width="4"/>
+                <path d="M0,0 L36,24 M36,0 L0,24" stroke="#C8102E" stroke-width="2"/>
+                <path d="M18,0 V24 M0,12 H36" stroke="#FFFFFF" stroke-width="6.5"/>
+                <path d="M18,0 V24 M0,12 H36" stroke="#C8102E" stroke-width="3.8"/>
+              </svg>
+              <span class="lang-name">English</span>
+              <span class="lang-code">EN</span>
+            </button>
+            <button type="button" class="lang-opt" data-lang="es" role="menuitemradio" aria-checked="false">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="24" rx="2" fill="#AA151B"/>
+                <rect y="6" width="36" height="12" fill="#F1BF00"/>
+                <rect x="8.5" y="9" width="4.2" height="6" rx="1" fill="#AA151B"/>
+                <rect x="9.6" y="10.2" width="2" height="3.6" fill="#F1BF00"/>
+              </svg>
+              <span class="lang-name">Español</span>
+              <span class="lang-code">ES</span>
+            </button>
+            <button type="button" class="lang-opt" data-lang="de" role="menuitemradio" aria-checked="false">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="8" fill="#111111"/>
+                <rect y="8" width="36" height="8" fill="#DD0000"/>
+                <rect y="16" width="36" height="8" fill="#FFCE00"/>
+              </svg>
+              <span class="lang-name">Deutsch</span>
+              <span class="lang-code">DE</span>
+            </button>
+            <button type="button" class="lang-opt" data-lang="ja" role="menuitemradio" aria-checked="false">
+              <svg viewBox="0 0 36 24" class="flag-svg" aria-hidden="true">
+                <rect width="36" height="24" rx="2" fill="#FFFFFF"/>
+                <circle cx="18" cy="12" r="6.5" fill="#BC002D"/>
+              </svg>
+              <span class="lang-name">日本語</span>
+              <span class="lang-code">JA</span>
+            </button>
+          </div>
+        </div>
+
+        <nav class="top-tabs" id="topTabs" aria-label="Ana Ekran Sekmeleri">
+          <button type="button" class="top-tab active" data-screen="kok">KÖK</button>
+          <button type="button" class="top-tab" data-screen="ray_ptz">RAY / PTZ</button>
+          <button type="button" class="top-tab" data-screen="takip">TAKİP</button>
+          <button type="button" class="top-tab" data-screen="kamera_kontrol">KAMERA KONTROL</button>
+          <button type="button" class="top-tab" data-screen="ses_mix">SES MIX</button>
+          <button type="button" class="top-tab" data-screen="reji_yayin">REJİ / YAYIN</button>
+          <button type="button" class="top-tab" data-screen="rop">RÖP</button>
+        </nav>
+
+        <div class="header-right">
+          <button
+            type="button"
+            class="header-vkb-btn"
+            id="headerVkbBtn"
+            title="Taşınabilir Sanal Klavyeyi Aç/Kapat"
+          >
+            ⌨ KLAVYE
+          </button>
+
+          <button
+            type="button"
+            class="lock-rec-btn"
+            id="headerLockRecBtn"
+            title="REJİ / YAYIN ekranında çift tıklayarak 9 noktalı kilit ile kaydı durdurun"
+          >
+            <svg class="lock-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              <rect x="4" y="11" width="16" height="10" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+            </svg>
+            <span class="rec-dot" id="headerRecDot"></span>
+            <span class="rec-label">KAYIT</span>
+            <span class="rec-tc" id="headerRecTc">00:00:00:00</span>
+          </button>
+
+          <div class="device-battery" id="headerBattery" title="Cihaz Batarya Durumu">
+            <div class="batt-shell">
+              <div class="batt-fill" id="headerBattFill" style="width: 100%"></div>
+            </div>
+            <span class="batt-pct" id="headerBattPct">AC</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Screens 2..7 Vector Workspaces Host -->
+      <div class="vector-screens-host hidden" id="vectorScreensHost" aria-label="Canlı Kontrol Ekranları"></div>
+
+      <!-- Screen 1: Live KÖK Workspace -->
+      <section class="kok-workspace" id="kokWorkspace" aria-label="KÖK Ana Kontrol Merkezi">
+        <div class="kok-col kok-col-left">
+        <!-- Top-Left: BLE SCAN & WI-FI BAĞLANTI -->
+        <article class="kok-card" id="cardBle">
+          <div class="card-head">
+            <h2>BLE SCAN &amp; WI-FI BAĞLANTI</h2>
+            <span class="card-meta" id="bleProtocolMeta">BLE 0xFFF0 • UDP:9004 • 127.0.0.1</span>
+          </div>
+
+          <div class="slot-row">
+            <div class="slot-pills" id="kokSlotPills">
+              <button type="button" class="slot-pill active" data-slot="1"><span class="dot"></span>KAMERA 1</button>
+              <button type="button" class="slot-pill" data-slot="2"><span class="dot"></span>KAMERA 2</button>
+              <button type="button" class="slot-pill" data-slot="3"><span class="dot"></span>KAMERA 3</button>
+              <button type="button" class="slot-pill" data-slot="4"><span class="dot"></span>KAMERA 4</button>
+              <button type="button" class="slot-pill" data-slot="slider"><span class="dot"></span>SLIDER</button>
+            </div>
+            <button type="button" class="btn-cyan-solid" id="bleScanBtn">BLE SCAN BAŞLAT</button>
+          </div>
+
+          <div class="form-rows">
+            <div class="input-row">
+              <label for="kokSsidInput">YEREL WI-FI SSID</label>
+              <input id="kokSsidInput" type="text" placeholder="Örn: StudioWiFi_5G" autocomplete="off" />
+              <button type="button" class="btn-inline" id="wifiPickerBtn">AĞ SEÇ</button>
+            </div>
+            <div class="input-row">
+              <label for="kokPassInput">WI-FI ŞİFRESİ</label>
+              <input id="kokPassInput" type="password" placeholder="Wi-Fi şifresi" autocomplete="off" />
+              <button type="button" class="btn-inline" id="togglePassBtn">GÖSTER</button>
+            </div>
+            <div class="input-row">
+              <label for="kokManualIpInput">DOĞRUDAN IP</label>
+              <input id="kokManualIpInput" type="text" placeholder="Opsiyonel IP (boş = tikli K1→K4 sırayla bağlan)" autocomplete="off" />
+              <button type="button" class="btn-inline-accent" id="directConnectBtn" title="IP yazılıysa doğrudan IP'ye bağlar; boşsa altta K1..K4 işaretli kameraları sırayla bağlar">BAĞLAN</button>
+            </div>
+          </div>
+
+          <div class="devices-box">
+            <div class="devices-head">
+              <span>BULUNAN CİHAZLAR</span>
+              <span class="devices-status" id="bleStatusText">Tarama bekliyor...</span>
+            </div>
+            <div class="devices-list" id="bleDevicesList"></div>
+          </div>
+        </article>
+
+        <!-- Bottom-Left: KLASÖR & KAYIT YÖNETİMİ -->
+        <article class="kok-card" id="cardRec">
+          <div class="card-head">
+            <h2>KLASÖR &amp; KAYIT YÖNETİMİ</h2>
+            <span class="disk-pill" id="diskFreeBadge">DİSK: — BOŞ</span>
+          </div>
+
+          <div class="input-row rec-dir-row">
+            <label for="kokRecDirInput">KLASÖR</label>
+            <input id="kokRecDirInput" type="text" placeholder="D:\anti\pocket_quad_studio\recordings" />
+            <button type="button" class="btn-inline" id="browseDirBtn">GÖZAT...</button>
+            <button type="button" class="btn-inline" id="openDirBtn">KLASÖRÜ AÇ</button>
+          </div>
+
+          <div class="settings-split">
+            <div class="sub-box">
+              <div class="sub-label">SYNC KARE HIZI</div>
+              <div class="seg-row" id="fpsBtnGroup">
+                <button type="button" class="seg-btn" data-fps="24">24p</button>
+                <button type="button" class="seg-btn active" data-fps="25">25p</button>
+                <button type="button" class="seg-btn" data-fps="30">30p</button>
+                <button type="button" class="seg-btn" data-fps="50">50p</button>
+                <button type="button" class="seg-btn" data-fps="60">60p</button>
+              </div>
+            </div>
+
+            <div class="sub-box">
+              <div class="sub-label">PC ISO YAYIN / KAYIT KALİTESİ</div>
+              <div class="seg-row quality-grid" id="qualityBtnGroup">
+                <button type="button" class="seg-btn quality-btn" data-quality="480p_2m">
+                  <strong>480p · 2 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+                <button type="button" class="seg-btn quality-btn" data-quality="720p_3m">
+                  <strong>720p · 3 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+                <button type="button" class="seg-btn quality-btn" data-quality="720p_4m">
+                  <strong>720p · 4 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+                <button type="button" class="seg-btn quality-btn" data-quality="1080p_6m">
+                  <strong>1080p · 6 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+                <button type="button" class="seg-btn quality-btn active" data-quality="1080p_8m">
+                  <strong>1080p · 8 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+                <button type="button" class="seg-btn quality-btn" data-quality="1080p_10m">
+                  <strong>1080p · 10 MB</strong>
+                  <small class="q-ratio">9:16</small>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="action-cards-row">
+            <button type="button" class="rec-card-btn" id="isoRecBtn">
+              <span class="rec-card-title">ISO KAYIT</span>
+              <span class="rec-card-sub" id="isoRecSub">PC Disk MP4 + Reji XML</span>
+            </button>
+            <button type="button" class="rec-card-btn" id="camRecBtn">
+              <span class="rec-card-title">KAMERA KAYIT</span>
+              <span class="rec-card-sub" id="camRecSub">Tüm Kartlara REC</span>
+            </button>
+            <button type="button" class="rec-card-btn" id="powerSaveBtn" title="Kayıt ve yayın devam ederken kamera ekranı güç tasarrufu durumunu açar">
+              <span class="rec-card-title">GÜÇ TASARRUFU</span>
+              <span class="rec-card-sub" id="powerSaveSub">Kayıt/Yayın Açık • OLED Uyku</span>
+            </button>
+          </div>
+
+          <div class="rec-bottom-bar">
+            <div class="rec-meta-info">
+              <span>KAYIT FORMATI: <strong>MP4 (H.264)</strong></span>
+              <span>SON OTURUM: <strong id="lastSessionText">—</strong></span>
+            </div>
+            <div class="format-box">
+              <span class="format-lbl">EKRAN FORMATI</span>
+              <div class="seg-row" id="formatBtnGroup">
+                <button type="button" class="seg-btn" data-format="16:9">16:9 YATAY</button>
+                <button type="button" class="seg-btn active" data-format="9:16">9:16 DİKEY</button>
+              </div>
+            </div>
+          </div>
+        </article>
+        </div>
+
+        <div class="kok-col kok-col-right">
+        <!-- Top-Right: ÖNİZLEME -->
+        <article class="kok-card" id="cardPreview">
+          <div class="card-head">
+            <h2 id="previewPanelTitle">9:16 DİKEY ÖNİZLEME</h2>
+            <span class="card-meta cyan" id="previewMetaBadge">SD 3K • ISO 1080p 8 MB • 25 FPS</span>
+          </div>
+
+          <div class="preview-stage-wrap">
+            <div class="preview-frame ratio-9-16" id="kokPreviewFrame">
+              <img class="preview-mjpeg hidden" id="kokPreviewImg" alt="Canlı Kamera Önizleme" />
+              <canvas class="preview-canvas" id="kokPreviewCanvas"></canvas>
+
+              <div class="pv-overlay-top">
+                <span class="pv-badge" id="pvCamBattBadge">🔋 —</span>
+                <div class="pv-vu-pair" aria-label="Stereo Ses Seviyesi">
+                  <div class="pv-vu-bars">
+                    <div class="pv-vu-bar"><div class="pv-vu-fill" id="pvVuL"></div></div>
+                    <div class="pv-vu-bar"><div class="pv-vu-fill" id="pvVuR"></div></div>
+                  </div>
+                  <span class="pv-vu-db" id="pvVuDb">-∞</span>
+                </div>
+              </div>
+
+              <div class="pv-overlay-bottom">
+                <span class="pv-cam-label" id="pvCamLabel">KAMERA 1 - Çevrimdışı</span>
+                <div class="pv-bot-right">
+                  <div class="pv-rec-badges">
+                    <span class="pv-rec-tag hidden" id="pvSdRecTag">● SD REC</span>
+                    <span class="pv-iso-tag hidden" id="pvIsoRecTag">● PC ISO</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="mon-fs-btn"
+                    id="kokFsBtn"
+                    data-pgm-fs-btn
+                    title="Tam Ekran Aç / Geri Dön"
+                  >
+                    ⛶ TAM EKRAN
+                  </button>
+                  <button
+                    type="button"
+                    class="mon-marker-btn"
+                    id="kokMarkerBtn"
+                    data-reji-marker-btn
+                    title="Canlı Reji Zaman Çizelgesine Marker Ekle (Kısayol: M)"
+                  >
+                    ★ MARKER
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Bottom-Right: DUML PROTOKOL İZLEYİCİ + 4 BOTTOM BUTTONS -->
+        <div class="kok-right-bottom">
+          <article class="kok-card duml-card" id="cardDuml">
+            <div class="card-head">
+              <h2>DUML PROTOKOL İZLEYİCİ</h2>
+              <div class="duml-controls">
+                <button type="button" class="btn-inline-xs" id="changePatternBtn" title="Kilit Desenini Değiştir">DESEN</button>
+                <button type="button" class="btn-inline-xs active" id="dumlToggleBtn">DUML AÇIK</button>
+                <button type="button" class="btn-inline-xs" id="dumlClearBtn">TEMİZLE</button>
+              </div>
+            </div>
+            <div class="duml-terminal" id="dumlTerminal"></div>
+          </article>
+
+          <div class="bottom-actions-row">
+            <button type="button" class="footer-action-btn" id="demoModeBtn">DEMO MODU</button>
+            <button type="button" class="footer-action-btn" id="refreshBtn">YENİLE</button>
+            <button type="button" class="footer-action-btn danger" id="resetSystemBtn">SİSTEMİ SIFIRLA</button>
+            <button type="button" class="footer-action-btn primary" id="saveSettingsBtn">AYARLARI KAYDET</button>
+          </div>
+        </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 9-Dot Phone Pattern Lock Modal (Stop Recordings / Set Pattern) -->
+  <div class="modal-backdrop hidden" id="patternModal" role="dialog" aria-modal="true" aria-labelledby="patternTitle">
+    <div class="modal-card pattern-card" id="patternCard">
+      <div class="modal-head">
+        <h3 id="patternTitle">KAYDI DURDURMA KİLİDİ</h3>
+        <button type="button" class="modal-close" id="patternCloseBtn" aria-label="Kapat">✕</button>
+      </div>
+      <p class="pattern-desc" id="patternDesc">Tüm kamera ve ISO kayıtlarını durdurmak için kilit desenini çizin.</p>
+
+      <div class="pattern-pad" id="patternPad">
+        <svg class="pattern-svg" id="patternSvg" viewBox="0 0 270 270" aria-hidden="true">
+          <polyline id="patternLine" points="" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+          <line id="patternDragLine" x1="0" y1="0" x2="0" y2="0" stroke-width="4" stroke-linecap="round" class="hidden" />
+        </svg>
+        <div class="pattern-dots" id="patternDots">
+          <div class="p-dot" data-dot="1"><span></span></div>
+          <div class="p-dot" data-dot="2"><span></span></div>
+          <div class="p-dot" data-dot="3"><span></span></div>
+          <div class="p-dot" data-dot="4"><span></span></div>
+          <div class="p-dot" data-dot="5"><span></span></div>
+          <div class="p-dot" data-dot="6"><span></span></div>
+          <div class="p-dot" data-dot="7"><span></span></div>
+          <div class="p-dot" data-dot="8"><span></span></div>
+          <div class="p-dot" data-dot="9"><span></span></div>
+        </div>
+      </div>
+
+      <div class="pattern-footer">
+        <span class="pattern-hint" id="patternHint">Varsayılan: 1 → 4 → 7 → 8 → 9 (L)</span>
+        <div class="pattern-btns">
+          <button type="button" class="btn-inline" id="patternClearBtn">TEMİZLE</button>
+          <button type="button" class="btn-inline" id="patternCancelBtn">İPTAL</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wi-Fi Picker Modal -->
+  <div class="modal-backdrop hidden" id="wifiModal" role="dialog" aria-modal="true" aria-labelledby="wifiModalTitle">
+    <div class="modal-card wifi-card">
+      <div class="modal-head">
+        <h3 id="wifiModalTitle">YEREL WI-FI AĞLARI</h3>
+        <button type="button" class="modal-close" id="wifiCloseBtn" aria-label="Kapat">✕</button>
+      </div>
+      <div class="wifi-list" id="wifiList"></div>
+    </div>
+  </div>
+
+  <!-- Folder Browser Modal -->
+  <div class="modal-backdrop hidden" id="dirBrowserModal" role="dialog" aria-modal="true" aria-labelledby="dirModalTitle">
+    <div class="modal-card dir-card">
+      <div class="modal-head">
+        <h3 id="dirModalTitle">KAYIT KLASÖRÜ SEÇİN</h3>
+        <button type="button" class="modal-close" id="dirCloseBtn" aria-label="Kapat">✕</button>
+      </div>
+      <div class="dir-drives" id="dirDrivesBar"></div>
+      <div class="dir-nav-row">
+        <button type="button" class="btn-inline" id="dirUpBtn">⬆ ÜST KLASÖR</button>
+        <input type="text" class="dir-path-input" id="dirCurrentPath" readonly />
+      </div>
+      <div class="dir-list" id="dirFolderList"></div>
+      <div class="dir-mkdir-row">
+        <input type="text" id="dirNewFolderInput" placeholder="Yeni klasör adı..." autocomplete="off" />
+        <button type="button" class="btn-inline" id="dirMkdirBtn">+ OLUŞTUR</button>
+      </div>
+      <div class="dir-footer">
+        <button type="button" class="btn-inline" id="dirNativeBtn" title="Windows Klasör Penceresini aç">Windows Penceresi</button>
+        <div class="dir-footer-right">
+          <button type="button" class="btn-inline" id="dirCancelBtn">İPTAL</button>
+          <button type="button" class="btn-inline-accent" id="dirSelectBtn">BU KLASÖRÜ SEÇ</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Compact Floating Dock (toggleable with H) -->
+  <aside class="proto-dock" id="protoDock" aria-label="PSD Test Araçları">
+    <span class="proto-pill" id="protoStatusPill">KÖK • 9:16</span>
+    <button class="proto-btn" id="protoHotspotBtn" title="PSD ekranlarındaki alanları göster">Alanları Göster</button>
+    <a class="proto-btn" href="/live.html" title="Eski canlı kontrol arayüzüne geç">Eski Arayüz</a>
+    <button class="proto-btn" id="protoHideBtn" title="Bu çubuğu gizle/göster (H)">Gizle</button>
+  </aside>
+
+  <div class="proto-toast" id="protoToast"></div>
+
+  <!-- 5-Second Startup Video Intro Overlay -->
+  <div class="intro-splash" id="introSplash" role="dialog" aria-label="QUAD STUDIO COMBO Açılış Animasyonu">
+    <video
+      id="introVideo"
+      class="intro-video"
+      data-src="/intro.mp4"
+      autoplay
+      muted
+      playsinline
+      webkit-playsinline
+      preload="auto"
+    ></video>
+    <div class="intro-hud">
+      <div class="intro-progress-wrap">
+        <span class="intro-status-lbl" id="introStatusLbl">Sistem hazırlanıyor...</span>
+        <div class="intro-bar-track"><div class="intro-bar-fill" id="introBarFill"></div></div>
+      </div>
+      <button type="button" class="intro-skip-btn" id="introSkipBtn">ATLA ›</button>
+    </div>
+  </div>
+
+  <script src="/screens_ui.js?v=20261225b"></script>
+  <script src="/psd_ui.js?v=20261225b"></script>
+  <script src="/vkb.js?v=20261225b"></script>
+</body>
+</html>
