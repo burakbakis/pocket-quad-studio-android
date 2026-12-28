@@ -24,6 +24,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import com.pocketquad.studio.studio.CrashReporter
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -194,6 +195,7 @@ class DjiBleProvisioner(private val context: Context) {
     }
 
     fun scan(durationSec: Double = 4.0, completion: (List<DiscoveredBleCamera>) -> Unit) {
+        CrashReporter.crumb("BLE.scan(hasPerm=${hasBlePermissions()})")
         if (!hasBlePermissions()) {
             isScanning = false
             onScanStateChanged?.invoke()
@@ -311,6 +313,7 @@ class DjiBleProvisioner(private val context: Context) {
         pin: String = "5160",
         completion: (BleProvisionResult) -> Unit
     ) {
+        CrashReporter.crumb("BLE.provisionWifi(addr=${device.address}, res=$resolution, fps=$fps)")
         if (!hasBleConnectPerm()) {
             completion(BleProvisionResult(false, device.name, device.model, device.address, emptyList(), "Bluetooth baglanti izni (BLUETOOTH_CONNECT) verilmedi"))
             return
@@ -391,6 +394,7 @@ class DjiBleProvisioner(private val context: Context) {
         }
 
         val step = steps[idx]
+        CrashReporter.crumb("BLE.step[${idx + 1}/${steps.size}]:${step.name}")
         onProvisionProgress?.invoke("Adim ${idx + 1}/${steps.size}: ${step.name}")
         onDumlLog?.invoke("BLE TX: ${step.name}", step.pkt)
 
@@ -463,6 +467,7 @@ class DjiBleProvisioner(private val context: Context) {
     }
 
     private fun startConnectGatt(device: BluetoothDevice) {
+        CrashReporter.crumb("BLE.startConnectGatt(${device.address})")
         connectTimeoutRunnable?.let { main.removeCallbacks(it) }
         val r = Runnable { finishDiscovery(false, "BLE baglanti zaman asimi") }
         connectTimeoutRunnable = r
@@ -566,6 +571,7 @@ class DjiBleProvisioner(private val context: Context) {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             main.post {
                 try {
+                    CrashReporter.crumb("BLE.gattState(status=$status, state=$newState)")
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
                         val mtuOk = try { gatt.requestMtu(247) } catch (_: Throwable) { false }
                         if (!mtuOk) {

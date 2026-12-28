@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.view.Surface
+import com.pocketquad.studio.studio.CrashReporter
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
@@ -254,6 +255,7 @@ class RtmpSlotServer(
     private var activeClient: Socket? = null
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
+    private val mjpegReaderLock = Any()
     private var mjpegThread: HandlerThread? = null
     private var mjpegHandler: Handler? = null
     private var mjpegReader: ImageReader? = null
@@ -427,6 +429,7 @@ class RtmpSlotServer(
         activeClient = sock
         sock.tcpNoDelay = true
         peerIp = sock.inetAddress?.hostAddress?.removePrefix("::ffff:")
+        CrashReporter.crumb("RTMP($slotId) TCP baglandi: ${peerIp ?: "?"}")
         emitLog("RTMP TCP baglandi: ${peerIp ?: "kamera"}")
 
         try {
@@ -810,13 +813,115 @@ class RtmpSlotServer(
         val pps = ppsBaos.toByteArray()
         if (sps.isEmpty() || pps.isEmpty()) return
 
+        val dims = parseSpsDimensions(sps)
         synchronized(this) {
             spsAnnexB = sps
             ppsAnnexB = pps
+            if (dims != null) {
+                videoWidth = dims.first
+                videoHeight = dims.second
+            }
             waitingKeyframeAfterReset = true
+            CrashReporter.crumb("RTMP($slotId) SPS/PPS ${videoWidth}x${videoHeight}")
             configureCodec(sps, pps)
         }
-        emitLog("RTMP H.264 SPS/PPS alindi")
+        emitLog("RTMP H.264 SPS/PPS alindi (${videoWidth}x${videoHeight})")
+    }
+
+    private fun parseSpsDimensions(sps: ByteArray): Pair<Int, Int>? {
+        return try {
+            var start = 0
+            if (sps.size >= 4 && sps[0].toInt() == 0 && sps[1].toInt() == 0 && sps[2].toInt() == 0 && sps[3].toInt() == 1) start = 4
+            else if (sps.size >= 3 && sps[0].toInt() == 0 && sps[1].toInt() == 0 && sps[2].toInt() == 1) start = 3
+            if (start + 1 >= sps.size) return null
+
+            val rbsp = ByteArrayOutputStream(sps.size)
+            var z = 0
+            for (i in (start + 1) until sps.size) {
+                val b = sps[i].toInt() and 0xFF
+                if (z == 2 && b == 0x03) { z = 0; continue }
+                rbsp.write(b)
+                z = if (b == 0) z + 1 else 0
+            }
+            val data = rbsp.toByteArray()
+            val totalBits = data.size * 8
+            var bitPos = 0
+
+            fun readBit(): Int {
+                if (bitPos >= totalBits) return 0
+                val v = (data[bitPos ushr 3].toInt() ushr (7 - (bitPos and 7))) and 1
+                bitPos += 1
+                return v
+            }
+
+            fun readBits(n: Int): Int {
+                var v = 0
+                for (i in 0 until n) v = (v shl 1) or readBit()
+                return v
+            }
+
+            fun readUe(): Int {
+                var zeros = 0
+                while (bitPos < totalBits && readBit() == 0) zeros += 1
+                return ((1 shl zeros) - 1) + readBits(zeros)
+            }
+
+            fun readSe(): Int {
+                val u = readUe()
+                return if ((u and 1) == 1) (u + 1) ushr 1 else -(u ushr 1)
+            }
+
+            val profileIdc = readBits(8)
+            readBits(16) // constraint_flags + reserved + level_idc
+            readUe() // seq_parameter_set_id
+            var chromaFormatIdc = 1
+            if (profileIdc in intArrayOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)) {
+                chromaFormatIdc = readUe()
+                if (chromaFormatIdc == 3) readBit()
+                readUe(); readUe(); readBit()
+                if (readBit() == 1) {
+                    val count = if (chromaFormatIdc != 3) 8 else 12
+                    for (i in 0 until count) {
+                        if (readBit() == 1) {
+                            val size = if (i < 6) 16 else 64
+                            var lastScale = 8
+                            var nextScale = 8
+                            for (j in 0 until size) {
+                                if (nextScale != 0) {
+                                    nextScale = (lastScale + readSe() + 256) % 256
+                                }
+                                lastScale = if (nextScale == 0) lastScale else nextScale
+                            }
+                        }
+                    }
+                }
+            }
+            readUe() // log2_max_frame_num_minus4
+            val pocType = readUe()
+            if (pocType == 0) readUe()
+            else if (pocType == 1) {
+                readBit(); readSe(); readSe()
+                val n = readUe().coerceAtMost(256)
+                for (i in 0 until n) readSe()
+            }
+            readUe(); readBit()
+            val picW = readUe()
+            val picH = readUe()
+            val frameMbsOnly = readBit()
+            if (frameMbsOnly == 0) readBit()
+            readBit()
+            var cropL = 0; var cropR = 0; var cropT = 0; var cropB = 0
+            if (readBit() == 1) {
+                cropL = readUe(); cropR = readUe(); cropT = readUe(); cropB = readUe()
+            }
+            val cropUnitX = if (chromaFormatIdc == 0) 1 else if (chromaFormatIdc == 3) 1 else 2
+            val cropUnitY = (2 - frameMbsOnly) * (if (chromaFormatIdc == 1) 2 else 1)
+            val w = (picW + 1) * 16 - (cropL + cropR) * cropUnitX
+            val h = (2 - frameMbsOnly) * (picH + 1) * 16 - (cropT + cropB) * cropUnitY
+            if (w in 160..4096 && h in 120..4096) w to h else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun latestJpegBytes(): ByteArray? = synchronized(jpegLock) { latestJpeg }
@@ -836,41 +941,46 @@ class RtmpSlotServer(
     private fun ensureMjpegReader(width: Int, height: Int): Surface? {
         val w = width.coerceIn(320, 1920)
         val h = height.coerceIn(240, 1920)
-        val existing = mjpegReader
-        if (existing != null && mjpegReaderW == w && mjpegReaderH == h) {
-            return existing.surface
-        }
-        try { mjpegReader?.close() } catch (_: Throwable) {}
-        if (mjpegThread == null) {
-            val ht = HandlerThread("rtmp-mjpeg-$slotId").apply { start() }
-            mjpegThread = ht
-            mjpegHandler = Handler(ht.looper)
-        }
-        val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 2)
-        reader.setOnImageAvailableListener({ r ->
-            var img: Image? = null
-            try {
-                img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                val now = System.currentTimeMillis()
-                if (now - lastJpegEncodeMs < 55L) return@setOnImageAvailableListener
-                lastJpegEncodeMs = now
-                val jpeg = encodeYuvImageToJpeg(img)
-                if (jpeg != null) {
-                    synchronized(jpegLock) {
-                        latestJpeg = jpeg
-                        latestJpegSeq += 1L
-                        jpegLock.notifyAll()
+        synchronized(mjpegReaderLock) {
+            val existing = mjpegReader
+            if (existing != null && mjpegReaderW == w && mjpegReaderH == h) {
+                return existing.surface
+            }
+            try { mjpegReader?.close() } catch (_: Throwable) {}
+            if (mjpegThread == null) {
+                val ht = HandlerThread("rtmp-mjpeg-$slotId").apply { start() }
+                mjpegThread = ht
+                mjpegHandler = Handler(ht.looper)
+            }
+            val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 4)
+            reader.setOnImageAvailableListener({ r ->
+                synchronized(mjpegReaderLock) {
+                    if (r !== mjpegReader) return@setOnImageAvailableListener
+                    var img: Image? = null
+                    try {
+                        img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        val now = System.currentTimeMillis()
+                        if (now - lastJpegEncodeMs < 55L) return@setOnImageAvailableListener
+                        lastJpegEncodeMs = now
+                        val jpeg = encodeYuvImageToJpeg(img)
+                        if (jpeg != null) {
+                            synchronized(jpegLock) {
+                                latestJpeg = jpeg
+                                latestJpegSeq += 1L
+                                jpegLock.notifyAll()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { img?.close() } catch (_: Throwable) {}
                     }
                 }
-            } catch (_: Throwable) {
-            } finally {
-                try { img?.close() } catch (_: Throwable) {}
-            }
-        }, mjpegHandler)
-        mjpegReader = reader
-        mjpegReaderW = w
-        mjpegReaderH = h
-        return reader.surface
+            }, mjpegHandler)
+            mjpegReader = reader
+            mjpegReaderW = w
+            mjpegReaderH = h
+            return reader.surface
+        }
     }
 
     private fun encodeYuvImageToJpeg(img: Image): ByteArray? {
@@ -939,19 +1049,26 @@ class RtmpSlotServer(
         val cfgH = if (videoHeight > 0) videoHeight else 720
         val surf = surface ?: ensureMjpegReader(cfgW, cfgH) ?: return
         releaseCodecOnly()
-        try {
-            val fmt = MediaFormat.createVideoFormat("video/avc", cfgW, cfgH)
-            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-            fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-            val c = MediaCodec.createDecoderByType("video/avc")
-            c.configure(fmt, surf, null, 0)
-            c.start()
-            codec = c
-            waitingKeyframeAfterReset = true
-        } catch (e: Throwable) {
-            emitLog("MediaCodec hata: ${e.message}")
-            releaseCodecOnly()
+        val fmt = MediaFormat.createVideoFormat("video/avc", cfgW, cfgH)
+        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+        fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+        val candidates = listOf(null, "c2.android.avc.decoder", "OMX.google.h264.decoder")
+        for (name in candidates) {
+            var c: MediaCodec? = null
+            try {
+                c = if (name == null) MediaCodec.createDecoderByType("video/avc") else MediaCodec.createByCodecName(name)
+                c.configure(fmt, surf, null, 0)
+                c.start()
+                codec = c
+                waitingKeyframeAfterReset = true
+                CrashReporter.crumb("MediaCodec($slotId) started (${name ?: "default"} ${cfgW}x${cfgH})")
+                return
+            } catch (e: Throwable) {
+                try { c?.release() } catch (_: Throwable) {}
+                emitLog("MediaCodec (${name ?: "default"}) hata: ${e.message}")
+            }
         }
+        releaseCodecOnly()
     }
 
     @Synchronized
@@ -967,10 +1084,12 @@ class RtmpSlotServer(
     @Synchronized
     private fun releaseCodec() {
         releaseCodecOnly()
-        try { mjpegReader?.close() } catch (_: Throwable) {}
-        mjpegReader = null
-        mjpegReaderW = 0
-        mjpegReaderH = 0
+        synchronized(mjpegReaderLock) {
+            try { mjpegReader?.close() } catch (_: Throwable) {}
+            mjpegReader = null
+            mjpegReaderW = 0
+            mjpegReaderH = 0
+        }
         try { mjpegThread?.quitSafely() } catch (_: Throwable) {}
         mjpegThread = null
         mjpegHandler = null

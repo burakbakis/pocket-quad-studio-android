@@ -199,8 +199,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     // 20 Hz unified motion + telemetry/sim tick
     private val stepRunnable = object : Runnable {
         override fun run() {
-            simTick += 1
-            var changed = false
+            try {
+                simTick += 1
+                var changed = false
 
             // Step timed A->B motion engine (synced with Cam 4 + SliderONE)
             if (motion.phase != "idle") {
@@ -296,7 +297,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 }
             }
 
-            if (changed) onStateChanged?.invoke()
+                if (changed) onStateChanged?.invoke()
+            } catch (t: Throwable) {
+                CrashReporter.crumb("stepRunnable err: ${t.message}")
+            }
             main.postDelayed(this, 50L)
         }
     }
@@ -424,6 +428,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun connectRealCamera(slotId: Int, name: String, model: String, manualIp: String?) {
+        CrashReporter.crumb("connectRealCamera(slot=$slotId, ip=$manualIp)")
         refreshHostIp()
         rtmp.ensureListener(slotId)
         val c = camera(slotId) ?: return
@@ -1031,6 +1036,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     // MARK: - RtmpSlotListener
 
     override fun onStreamState(slotId: Int, active: Boolean, peerIp: String?, width: Int, height: Int) {
+        CrashReporter.crumb("onStreamState(slot=$slotId, active=$active, ip=$peerIp, ${width}x${height})")
         val c = camera(slotId) ?: return
         if (!peerIp.isNullOrEmpty() && c.ip == null) {
             c.ip = peerIp
@@ -1099,6 +1105,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun setFormatAndQuality(screenFormatArg: String? = null, qualityTierArg: String? = null) {
+        CrashReporter.crumb("formatAndQuality(fmt=$screenFormatArg, q=$qualityTierArg)")
         if (screenFormatArg == "9:16" || screenFormatArg == "16:9") {
             screenFormat = screenFormatArg
         }

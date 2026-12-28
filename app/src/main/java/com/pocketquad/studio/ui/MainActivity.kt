@@ -9,13 +9,16 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -32,12 +35,25 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var studio: CameraStudioModel
     private lateinit var webBridge: LocalWebBridgeServer
-    private lateinit var webView: WebView
+    private lateinit var webViewContainer: FrameLayout
+    private var webView: WebView? = null
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var unseenCrashReport: String? = null
+
+    inner class AndroidDiagBridge {
+        @JavascriptInterface
+        fun openReport() {
+            uiHandler.post {
+                CrashReporter.showDialog(this@MainActivity, "Tani & Cokme Raporu (v2.0.3)", unseenCrashReport)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashReporter.install(applicationContext)
-        CrashReporter.crumb("MainActivity.onCreate")
+        unseenCrashReport = CrashReporter.consumeUnseenCrash(applicationContext)
+        CrashReporter.markSessionStart(applicationContext)
+        CrashReporter.crumb("MainActivity.onCreate (v2.0.3)")
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -48,7 +64,31 @@ class MainActivity : AppCompatActivity() {
         webBridge.onRequestPermissions = { uiHandler.post { ensureRuntimePermissions() } }
         webBridge.start()
 
-        webView = WebView(this).apply {
+        webViewContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#060A11"))
+        }
+        setContentView(webViewContainer)
+        mountNewWebView()
+        CrashReporter.ensureHandlerTop(applicationContext)
+
+        if (unseenCrashReport != null) {
+            uiHandler.post {
+                CrashReporter.showDialog(this, "Onceki Oturumda Cokme Tespit Edildi", unseenCrashReport)
+            }
+            uiHandler.postDelayed({ ensureRuntimePermissions() }, 2200L)
+        } else {
+            uiHandler.postDelayed({ ensureRuntimePermissions() }, 400L)
+        }
+    }
+
+    private fun mountNewWebView() {
+        val old = webView
+        if (old != null) {
+            try { (old.parent as? ViewGroup)?.removeView(old) } catch (_: Throwable) {}
+            try { old.destroy() } catch (_: Throwable) {}
+            webView = null
+        }
+        val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#060A11"))
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -59,12 +99,29 @@ class MainActivity : AppCompatActivity() {
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            addJavascriptInterface(AndroidDiagBridge(), "AndroidDiag")
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val hasCrash = unseenCrashReport != null || CrashReporter.hasHistory(applicationContext)
+                    val js = """
+                        (function(){
+                          if (document.getElementById('apkDiagPill')) return;
+                          var btn = document.createElement('button');
+                          btn.id = 'apkDiagPill';
+                          btn.type = 'button';
+                          btn.textContent = ${if (hasCrash) "'v2.0.3 · ÇÖKME RAPORU'" else "'v2.0.3 · TANI'"};
+                          btn.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:99999;padding:4px 9px;border-radius:999px;font:700 11px/1.2 monospace;cursor:pointer;border:1px solid ${if (hasCrash) "#ef4444" else "rgba(56,189,248,.4)"};background:${if (hasCrash) "rgba(185,28,28,.92)" else "rgba(11,17,28,.82)"};color:#f8fafc;';
+                          btn.onclick = function(){ if (window.AndroidDiag) window.AndroidDiag.openReport(); };
+                          document.body && document.body.appendChild(btn);
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(js, null)
+                }
+
                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                     CrashReporter.crumb("WebView render process gone (didCrash=${detail?.didCrash()})")
-                    uiHandler.postDelayed({
-                        try { view?.loadUrl("http://127.0.0.1:3840/") } catch (_: Throwable) {}
-                    }, 350L)
+                    uiHandler.post { mountNewWebView() }
                     return true
                 }
             }
@@ -77,16 +134,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        setContentView(webView)
-        webView.loadUrl("http://127.0.0.1:3840/")
-
-        CrashReporter.consumeUnseenCrash(this)?.let { crashText ->
-            uiHandler.post {
-                CrashReporter.showDialog(this, "Onceki Oturumda Cokme Tespit Edildi", crashText)
-            }
-        }
-
-        uiHandler.postDelayed({ ensureRuntimePermissions() }, 400L)
+        webView = wv
+        webViewContainer.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        wv.loadUrl("http://127.0.0.1:3840/")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -130,23 +180,46 @@ class MainActivity : AppCompatActivity() {
             needed.add(Manifest.permission.READ_MEDIA_VIDEO)
         }
         if (needed.isNotEmpty()) {
+            CrashReporter.crumb("RequestPerms: ${needed.joinToString(",")}")
             ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_RUNTIME_PERMS)
+        } else {
+            CrashReporter.crumb("All runtime permissions granted")
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RUNTIME_PERMS) {
+            val summary = permissions.indices.joinToString(", ") { i ->
+                val p = permissions[i].substringAfterLast('.')
+                val ok = grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
+                "$p=$ok"
+            }
+            CrashReporter.crumb("PermResult: $summary")
         }
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (this::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
+        val wv = webView
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
         } else {
             super.onBackPressed()
         }
     }
 
     override fun onDestroy() {
+        if (isFinishing) {
+            CrashReporter.markCleanExit(applicationContext)
+        }
         if (this::webBridge.isInitialized) webBridge.stop()
         if (this::studio.isInitialized) studio.release()
-        if (this::webView.isInitialized) webView.destroy()
+        webView?.let { wv ->
+            try { (wv.parent as? ViewGroup)?.removeView(wv) } catch (_: Throwable) {}
+            try { wv.destroy() } catch (_: Throwable) {}
+        }
+        webView = null
         super.onDestroy()
     }
 

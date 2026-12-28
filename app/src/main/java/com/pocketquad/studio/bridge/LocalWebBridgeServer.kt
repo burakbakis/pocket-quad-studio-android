@@ -134,12 +134,16 @@ class LocalWebBridgeServer(
         main.postDelayed({
             stateBroadcastPending = false
             if (stopped || wsClients.isEmpty()) return@postDelayed
-            val snap = studio.toSnapshotJson()
-            val frame = JSONObject().apply {
-                put("type", "state")
-                put("data", snap)
-            }.toString()
-            broadcastWsText(frame)
+            try {
+                val snap = studio.toSnapshotJson()
+                val frame = JSONObject().apply {
+                    put("type", "state")
+                    put("data", snap)
+                }.toString()
+                broadcastWsText(frame)
+            } catch (t: Throwable) {
+                CrashReporter.crumb("stateBroadcast error: ${t.message}")
+            }
         }, 55L)
     }
 
@@ -231,6 +235,7 @@ class LocalWebBridgeServer(
             if (pathname == "/api/crash-history" && method == "GET") {
                 sendJson(out, 200, JSONObject().apply {
                     put("ok", true)
+                    put("hasHistory", CrashReporter.hasHistory(context))
                     put("history", CrashReporter.readHistory(context))
                 })
                 sock.close(); return
@@ -330,6 +335,7 @@ class LocalWebBridgeServer(
                 val passVal = body.optString("password", "")
                 val pinVal = body.optString("pin", "5160")
                 val manualIp = body.optString("manualIp", "").trim()
+                CrashReporter.crumb("HTTP /api/ble/provision slot=$slotId manual=$manualIp tier=${studio.qualityTier}")
                 if (ssidVal.isNotBlank() && ssidVal != "LocalWiFi") {
                     studio.ssid = ssidVal
                     studio.saveStudioPrefs()
