@@ -112,6 +112,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     var streamResolution: String = resForTier(qualityTier)
     var dumlEnabled: Boolean = configStore.loadBoolean("dumlEnabled", true)
     var cameraPowerSave: Boolean = false
+        private set
     var lockPattern: List<Int> = configStore.loadLockPattern()
     var lastSessionName: String? = configStore.loadString("lastSessionName", "").ifBlank { null }
     var takipLockPan: Boolean = false
