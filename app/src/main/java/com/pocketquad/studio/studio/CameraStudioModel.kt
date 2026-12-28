@@ -354,6 +354,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun log(slotId: Int?, transport: String, label: String, hex: String = "") {
+        CrashReporter.crumb("[$transport${if (slotId != null) ":K$slotId" else ""}] $label${if (hex.isNotBlank()) " ${hex.take(48)}" else ""}")
         if (!dumlEnabled) return
         val entry = DumlLogEntry(slotId = slotId, transport = transport, label = label, hex = hex)
         main.post {
@@ -1418,6 +1419,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun probePocket3IpOnSubnet(hostIpVal: String, excludedIps: Set<String> = emptySet()): String? {
+        CrashReporter.crumb("probeSubnet(host=$hostIpVal, excl=${excludedIps.joinToString(",")})")
         if (!NetworkInterfaceHelper.isValidIpv4(hostIpVal)) return null
         val dot = hostIpVal.lastIndexOf('.')
         if (dot <= 0) return null
@@ -1448,7 +1450,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         }
         try { latch.await(1800, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
         exec.shutdownNow()
-        return foundIp.get()
+        val found = foundIp.get()
+        CrashReporter.crumb("probeSubnet result=${found ?: "null"}")
+        return found
     }
 
     fun toSnapshotJson(): JSONObject {

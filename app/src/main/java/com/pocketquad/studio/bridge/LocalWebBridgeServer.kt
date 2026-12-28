@@ -296,6 +296,7 @@ class LocalWebBridgeServer(
                     }
                 }
                 latch.await(((sec + 3.0) * 1000).toLong(), TimeUnit.MILLISECONDS)
+                CrashReporter.crumb("HTTP /api/ble/scan -> ${scanned.size} cihaz (${scanned.joinToString { it.name }})")
                 val devArr = JSONArray()
                 for (d in scanned) {
                     devArr.put(JSONObject().apply {
@@ -454,6 +455,7 @@ class LocalWebBridgeServer(
                 } else if (!errStr.isNullOrBlank()) {
                     studio.log(slotId, "BLE:ERR", errStr!!)
                 }
+                CrashReporter.crumb("HTTP /api/ble/provision slot=$slotId -> ok=$resOk ip=$resolvedIp err=$errStr hostIp=${studio.hostIp}")
 
                 sendJson(out, 200, JSONObject().apply {
                     put("ok", resOk)

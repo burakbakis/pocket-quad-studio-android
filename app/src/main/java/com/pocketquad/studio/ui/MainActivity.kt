@@ -44,7 +44,16 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openReport() {
             uiHandler.post {
-                CrashReporter.showDialog(this@MainActivity, "Tani & Cokme Raporu (v2.0.3)", unseenCrashReport)
+                val txt = unseenCrashReport
+                unseenCrashReport = null
+                CrashReporter.showDialog(this@MainActivity, "Canli Log & Tani Raporu (v2.0.4)", txt)
+            }
+        }
+
+        @JavascriptInterface
+        fun log(msg: String?) {
+            if (!msg.isNullOrBlank()) {
+                CrashReporter.crumb("JS: ${msg.take(220)}")
             }
         }
     }
@@ -53,7 +62,7 @@ class MainActivity : AppCompatActivity() {
         CrashReporter.install(applicationContext)
         unseenCrashReport = CrashReporter.consumeUnseenCrash(applicationContext)
         CrashReporter.markSessionStart(applicationContext)
-        CrashReporter.crumb("MainActivity.onCreate (v2.0.3)")
+        CrashReporter.crumb("MainActivity.onCreate (v2.0.4)")
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -103,15 +112,46 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    CrashReporter.crumb("WebView.onPageFinished(${url ?: ""})")
                     val hasCrash = unseenCrashReport != null || CrashReporter.hasHistory(applicationContext)
                     val js = """
                         (function(){
+                          if (!window.__pqsDiagHooked && window.AndroidDiag) {
+                            window.__pqsDiagHooked = true;
+                            window.addEventListener('error', function(e){
+                              window.AndroidDiag.log('window.error: ' + (e.message || e.error || 'unknown'));
+                            });
+                            window.addEventListener('unhandledrejection', function(e){
+                              window.AndroidDiag.log('promiseRejection: ' + (e.reason && e.reason.message ? e.reason.message : String(e.reason || 'err')));
+                            });
+                            var origFetch = window.fetch;
+                            if (typeof origFetch === 'function') {
+                              window.fetch = function(input, init) {
+                                var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                                return origFetch.apply(this, arguments).then(function(resp){
+                                  if (!resp.ok || u.indexOf('/api/ble') >= 0 || u.indexOf('/api/slider') >= 0) {
+                                    window.AndroidDiag.log('fetch ' + u + ' -> HTTP ' + resp.status);
+                                  }
+                                  return resp;
+                                }).catch(function(err){
+                                  window.AndroidDiag.log('fetch ERR ' + u + ': ' + (err && err.message ? err.message : err));
+                                  throw err;
+                                });
+                              };
+                            }
+                            document.addEventListener('click', function(ev){
+                              var b = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+                              if (b && b.id && b.id !== 'apkDiagPill') {
+                                window.AndroidDiag.log('click #' + b.id + ' (' + (b.textContent || '').trim().slice(0,24) + ')');
+                              }
+                            }, true);
+                          }
                           if (document.getElementById('apkDiagPill')) return;
                           var btn = document.createElement('button');
                           btn.id = 'apkDiagPill';
                           btn.type = 'button';
-                          btn.textContent = ${if (hasCrash) "'v2.0.3 · ÇÖKME RAPORU'" else "'v2.0.3 · TANI'"};
-                          btn.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:99999;padding:4px 9px;border-radius:999px;font:700 11px/1.2 monospace;cursor:pointer;border:1px solid ${if (hasCrash) "#ef4444" else "rgba(56,189,248,.4)"};background:${if (hasCrash) "rgba(185,28,28,.92)" else "rgba(11,17,28,.82)"};color:#f8fafc;';
+                          btn.textContent = ${if (hasCrash) "'v2.0.4 · ÇÖKME / LOG'" else "'v2.0.4 · CANLI LOG'"};
+                          btn.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:99999;padding:5px 10px;border-radius:999px;font:700 11px/1.2 monospace;cursor:pointer;border:1px solid ${if (hasCrash) "#ef4444" else "rgba(56,189,248,.55)"};background:${if (hasCrash) "rgba(185,28,28,.94)" else "rgba(11,17,28,.88)"};color:#f8fafc;box-shadow:0 2px 8px rgba(0,0,0,.45);';
                           btn.onclick = function(){ if (window.AndroidDiag) window.AndroidDiag.openReport(); };
                           document.body && document.body.appendChild(btn);
                         })();

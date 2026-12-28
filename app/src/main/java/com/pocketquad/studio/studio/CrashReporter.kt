@@ -2,18 +2,23 @@ package com.pocketquad.studio.studio
 
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Environment
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Captures uncaught JVM exceptions + Galaxy Tab A RAM/heap state + last user UI breadcrumbs
@@ -23,8 +28,10 @@ object CrashReporter {
     private const val HISTORY_FILE = "crash_history.log"
     private const val UNSEEN_FILE = "last_unseen_crash.txt"
     private const val CRUMB_FILE = "live_breadcrumbs.log"
+    private const val PREV_CRUMB_FILE = "prev_breadcrumbs.log"
     private const val SESSION_FLAG = "active_session.flag"
     private val breadcrumbs = ArrayDeque<String>()
+    private val ioExec = Executors.newSingleThreadExecutor()
     private var appContext: Context? = null
     private var installed = false
     private var prevHandler: Thread.UncaughtExceptionHandler? = null
@@ -67,10 +74,14 @@ object CrashReporter {
         val ctx = context.applicationContext
         appContext = ctx
         try {
+            val curCrumb = File(ctx.filesDir, CRUMB_FILE)
+            if (curCrumb.exists() && curCrumb.length() > 0L) {
+                File(ctx.filesDir, PREV_CRUMB_FILE).writeText(curCrumb.readText().takeLast(24000))
+            }
             val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
             File(ctx.filesDir, SESSION_FLAG).writeText("started=$stamp | API=${Build.VERSION.SDK_INT}")
             breadcrumbs.clear()
-            File(ctx.filesDir, CRUMB_FILE).writeText("")
+            curCrumb.writeText("")
         } catch (_: Throwable) {
         }
     }
@@ -86,15 +97,22 @@ object CrashReporter {
     @Synchronized
     fun crumb(action: String) {
         val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-        if (breadcrumbs.size >= 40) breadcrumbs.removeFirst()
+        if (breadcrumbs.size >= 260) breadcrumbs.removeFirst()
         breadcrumbs.addLast("$ts  $action")
         val ctx = appContext ?: return
         val now = System.currentTimeMillis()
-        if (now - lastDiskFlushMs >= 80L || action.contains("BLE") || action.contains("RTMP") || action.contains("MediaCodec") || action.contains("WebView")) {
+        val highPriority = action.contains("BLE") || action.contains("RTMP") || action.contains("MediaCodec") ||
+            action.contains("WebView") || action.contains("HTTP") || action.contains("JS:") ||
+            action.contains("ERR") || action.contains("probe") || action.contains("UDP")
+        if (now - lastDiskFlushMs >= 120L || highPriority) {
             lastDiskFlushMs = now
+            val snapshot = breadcrumbs.joinToString("\n")
             try {
-                File(ctx.filesDir, CRUMB_FILE).writeText(breadcrumbs.joinToString("\n"))
+                ioExec.execute {
+                    try { File(ctx.filesDir, CRUMB_FILE).writeText(snapshot) } catch (_: Throwable) {}
+                }
             } catch (_: Throwable) {
+                try { File(ctx.filesDir, CRUMB_FILE).writeText(snapshot) } catch (_: Throwable) {}
             }
         }
     }
@@ -181,17 +199,55 @@ object CrashReporter {
     }
 
     fun readHistory(context: Context): String {
-        val f = File(context.filesDir, HISTORY_FILE)
-        val mem = memorySummary(context)
-        val logs = if (f.exists()) f.readText().ifBlank { "Henuz cokme kaydi yok." } else "Henuz cokme kaydi yok."
-        return "Anlik Durum -> $mem\n\n$logs"
+        val ctx = context.applicationContext
+        val f = File(ctx.filesDir, HISTORY_FILE)
+        val mem = memorySummary(ctx)
+        val live = synchronized(this) { breadcrumbs.joinToString("\n") }
+            .ifBlank { try { File(ctx.filesDir, CRUMB_FILE).readText() } catch (_: Throwable) { "" } }
+        val prevLive = try { File(ctx.filesDir, PREV_CRUMB_FILE).readText() } catch (_: Throwable) { "" }
+        val crashes = if (f.exists()) f.readText().ifBlank { "(Henuz cokme kaydi yok)" } else "(Henuz cokme kaydi yok)"
+        return buildString {
+            appendLine("Cihaz: ${Build.MANUFACTURER} ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            appendLine("Anlik Durum -> $mem")
+            appendLine()
+            appendLine("=== CANLI ISLEM LOGU (BU OTURUM) ===")
+            appendLine(live.ifBlank { "(henuz islem yok)" })
+            if (prevLive.isNotBlank()) {
+                appendLine()
+                appendLine("=== ONCEKI OTURUM SON LOGLARI ===")
+                appendLine(prevLive.takeLast(6000))
+            }
+            appendLine()
+            appendLine("=== COKME / ANORMAL KAPANMA GECMISI ===")
+            appendLine(crashes)
+        }
     }
 
-    fun showDialog(context: Context, title: String = "Tani & Cokme Raporu", bodyOverride: String? = null) {
+    fun exportLogFile(context: Context, extraDir: File? = null): String? {
+        val body = readHistory(context)
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dirs = listOfNotNull(
+            extraDir,
+            try { File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "PocketQuadStudio") } catch (_: Throwable) { null },
+            File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, "logs")
+        )
+        for (d in dirs) {
+            try {
+                d.mkdirs()
+                val out = File(d, "pocket_quad_log_$stamp.txt")
+                out.writeText(body)
+                return out.absolutePath
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    fun showDialog(context: Context, title: String = "Canli Log & Tani Raporu", bodyOverride: String? = null) {
         val body = bodyOverride ?: readHistory(context)
         val tv = TextView(context).apply {
             text = body
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E2E8F0"))
             setBackgroundColor(Color.parseColor("#0B111C"))
@@ -199,14 +255,30 @@ object CrashReporter {
             setPadding(p, p, p, p)
             setTextIsSelectable(true)
         }
-        val scroll = ScrollView(context).apply { addView(tv) }
+        val scroll = ScrollView(context).apply {
+            addView(tv)
+            post { fullScroll(ScrollView.FOCUS_DOWN) }
+        }
         AlertDialog.Builder(context)
             .setTitle(title)
             .setView(scroll)
-            .setNeutralButton("Gecmisi Temizle") { _, _ ->
-                try { File(context.filesDir, HISTORY_FILE).delete() } catch (_: Throwable) {}
+            .setPositiveButton("Panoya Kopyala") { _, _ ->
+                try {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("PocketQuadStudioLog", body))
+                    val savedPath = exportLogFile(context)
+                    val msg = if (savedPath != null) "Log kopyalandi ve kaydedildi: $savedPath" else "Tum log panoya kopyalandi"
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                } catch (_: Throwable) {
+                }
             }
-            .setPositiveButton("Kapat", null)
+            .setNeutralButton("Temizle") { _, _ ->
+                try { File(context.filesDir, HISTORY_FILE).delete() } catch (_: Throwable) {}
+                try { File(context.filesDir, PREV_CRUMB_FILE).delete() } catch (_: Throwable) {}
+                synchronized(this) { breadcrumbs.clear() }
+                try { File(context.filesDir, CRUMB_FILE).writeText("") } catch (_: Throwable) {}
+            }
+            .setNegativeButton("Kapat", null)
             .show()
     }
 }
