@@ -11,6 +11,7 @@ import android.media.AudioTrack
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
@@ -273,6 +274,10 @@ class RtmpSlotServer(
     private var streamActive = false
     private var peerIp: String? = null
     private var waitingKeyframeAfterReset = true
+    @Volatile private var loggedFirstKeyFrame = false
+    @Volatile private var loggedFirstVideoOut = false
+    @Volatile private var loggedFirstJpeg = false
+    @Volatile private var loggedFirstAudio = false
 
     // Live AAC audio decoder + VU + AudioTrack monitor
     @Volatile private var audioMonitored = false
@@ -429,6 +434,10 @@ class RtmpSlotServer(
         activeClient = sock
         sock.tcpNoDelay = true
         peerIp = sock.inetAddress?.hostAddress?.removePrefix("::ffff:")
+        loggedFirstKeyFrame = false
+        loggedFirstVideoOut = false
+        loggedFirstJpeg = false
+        loggedFirstAudio = false
         CrashReporter.crumb("RTMP($slotId) TCP baglandi: ${peerIp ?: "?"}")
         emitLog("RTMP TCP baglandi: ${peerIp ?: "kamera"}")
 
@@ -628,6 +637,10 @@ class RtmpSlotServer(
                 streamActive = true
                 main.post { listenerProvider()?.onStreamState(slotId, true, peerIp, videoWidth, videoHeight) }
             }
+            if (isKey && !loggedFirstKeyFrame) {
+                loggedFirstKeyFrame = true
+                CrashReporter.crumb("RTMP($slotId) FirstKeyFrame len=${annexB.size}")
+            }
 
             feedDecoder(annexB, ptsUs, isKey, sps, pps)
             writeMuxerSample(annexB, ptsUs, isKey)
@@ -660,10 +673,15 @@ class RtmpSlotServer(
             audioSampleRate = sr
             audioChannelCount = ch
             try {
+                CrashReporter.crumb("RTMP($slotId) AudioConfig ${sr}Hz ${ch}ch")
                 val fmt = MediaFormat.createAudioFormat("audio/mp4a-latm", sr, ch)
                 fmt.setInteger(MediaFormat.KEY_IS_ADTS, 0)
                 fmt.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
-                val mc = MediaCodec.createDecoderByType("audio/mp4a-latm")
+                val mc = try {
+                    MediaCodec.createByCodecName("c2.android.aac.decoder")
+                } catch (_: Throwable) {
+                    MediaCodec.createDecoderByType("audio/mp4a-latm")
+                }
                 mc.configure(fmt, null, null, 0)
                 mc.start()
                 audioCodec = mc
@@ -694,8 +712,10 @@ class RtmpSlotServer(
                 }
                 if (audioMonitored) at.play()
                 audioTrack = at
+                CrashReporter.crumb("RTMP($slotId) AudioReady ${sr}Hz ${ch}ch")
             } catch (e: Throwable) {
                 emitLog("AAC decoder acilamadi: ${e.message}")
+                CrashReporter.crumb("RTMP($slotId) AudioErr: ${e.message}")
                 releaseAudioDecoderLocked()
             }
         }
@@ -760,6 +780,10 @@ class RtmpSlotServer(
             }
         }
         if (pcmChunk != null && pcmChunk.size >= 4) {
+            if (!loggedFirstAudio) {
+                loggedFirstAudio = true
+                CrashReporter.crumb("RTMP($slotId) FirstAudioFrame bytes=${pcmChunk.size}")
+            }
             val now = System.currentTimeMillis()
             if (now - lastVuPostMs >= 80L) {
                 lastVuPostMs = now
@@ -1043,25 +1067,97 @@ class RtmpSlotServer(
         return baos.toByteArray()
     }
 
+    private fun encodeOutputBufferToJpeg(buf: ByteBuffer, info: MediaCodec.BufferInfo, fmt: MediaFormat): ByteArray? {
+        val iw = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else videoWidth
+        val ih = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else videoHeight
+        if (iw <= 0 || ih <= 0) return null
+        val stride = if (fmt.containsKey(MediaFormat.KEY_STRIDE)) maxOf(iw, fmt.getInteger(MediaFormat.KEY_STRIDE)) else iw
+        val sliceH = if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) maxOf(ih, fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT)) else ih
+        val cf = if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+        val semiPlanar = (cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
+            cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedSemiPlanar ||
+            cf == 21)
+
+        val step = if (iw > 720 || ih > 720) 2 else 1
+        val outW = (iw / step) and 0xFFFE
+        val outH = (ih / step) and 0xFFFE
+        if (outW < 16 || outH < 16) return null
+
+        val base = info.offset
+        val lim = minOf(buf.limit(), base + info.size)
+        val nv21 = ByteArray(outW * outH * 3 / 2)
+        var dst = 0
+        for (r in 0 until outH) {
+            val rowOff = base + (r * step) * stride
+            if (step == 1 && rowOff + outW <= lim) {
+                buf.position(rowOff)
+                buf.get(nv21, dst, outW)
+                dst += outW
+            } else {
+                for (c in 0 until outW) {
+                    val idx = rowOff + c * step
+                    nv21[dst++] = if (idx < lim) buf.get(idx) else 0
+                }
+            }
+        }
+        val uvBase = base + stride * sliceH
+        val uvH = outH / 2
+        val uvW = outW / 2
+        if (semiPlanar) {
+            for (r in 0 until uvH) {
+                val rowOff = uvBase + (r * step) * stride
+                for (c in 0 until uvW) {
+                    val ui = rowOff + c * step * 2
+                    val vi = ui + 1
+                    nv21[dst++] = if (vi < lim) buf.get(vi) else 128.toByte()
+                    nv21[dst++] = if (ui < lim) buf.get(ui) else 128.toByte()
+                }
+            }
+        } else {
+            val uStride = maxOf(iw / 2, stride / 2)
+            val vBase = uvBase + uStride * (sliceH / 2)
+            for (r in 0 until uvH) {
+                val uRowOff = uvBase + (r * step) * uStride
+                val vRowOff = vBase + (r * step) * uStride
+                for (c in 0 until uvW) {
+                    val sc = c * step
+                    val ui = uRowOff + sc
+                    val vi = vRowOff + sc
+                    nv21[dst++] = if (vi < lim) buf.get(vi) else 128.toByte()
+                    nv21[dst++] = if (ui < lim) buf.get(ui) else 128.toByte()
+                }
+            }
+        }
+        val yuv = YuvImage(nv21, ImageFormat.NV21, outW, outH, null)
+        val baos = ByteArrayOutputStream()
+        yuv.compressToJpeg(Rect(0, 0, outW, outH), 68, baos)
+        return baos.toByteArray()
+    }
+
     @Synchronized
     private fun configureCodec(sps: ByteArray, pps: ByteArray) {
         val cfgW = if (videoWidth > 0) videoWidth else 1280
         val cfgH = if (videoHeight > 0) videoHeight else 720
-        val surf = surface ?: ensureMjpegReader(cfgW, cfgH) ?: return
+        val outSurface = surface
         releaseCodecOnly()
         val fmt = MediaFormat.createVideoFormat("video/avc", cfgW, cfgH)
         fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
         fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-        val candidates = listOf(null, "c2.android.avc.decoder", "OMX.google.h264.decoder")
+        val candidates = if (outSurface != null) {
+            listOf(null, "c2.android.avc.decoder", "OMX.google.h264.decoder")
+        } else {
+            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            listOf("c2.android.avc.decoder", "OMX.google.h264.decoder", null)
+        }
         for (name in candidates) {
             var c: MediaCodec? = null
             try {
                 c = if (name == null) MediaCodec.createDecoderByType("video/avc") else MediaCodec.createByCodecName(name)
-                c.configure(fmt, surf, null, 0)
+                c.configure(fmt, outSurface, null, 0)
                 c.start()
                 codec = c
                 waitingKeyframeAfterReset = true
-                CrashReporter.crumb("MediaCodec($slotId) started (${name ?: "default"} ${cfgW}x${cfgH})")
+                CrashReporter.crumb("MediaCodec($slotId) started (${name ?: "default"} ${cfgW}x${cfgH} surf=${outSurface != null})")
                 return
             } catch (e: Throwable) {
                 try { c?.release() } catch (_: Throwable) {}
@@ -1113,19 +1209,64 @@ class RtmpSlotServer(
                 val buf = c.getInputBuffer(inIdx)
                 if (buf != null) {
                     buf.clear()
-                    buf.put(annexB)
-                    c.queueInputBuffer(inIdx, 0, annexB.size, maxOf(0L, ptsUs), if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    if (annexB.size <= buf.remaining()) {
+                        buf.put(annexB)
+                        c.queueInputBuffer(inIdx, 0, annexB.size, maxOf(0L, ptsUs), if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    } else {
+                        c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                    }
                 }
             }
             val info = MediaCodec.BufferInfo()
             while (true) {
                 val outIdx = c.dequeueOutputBuffer(info, 0L)
                 when {
-                    outIdx >= 0 -> c.releaseOutputBuffer(outIdx, true)
+                    outIdx >= 0 -> {
+                        val hasSurface = (surface != null)
+                        if (!hasSurface && info.size >= 0) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastJpegEncodeMs >= 55L || !loggedFirstJpeg) {
+                                lastJpegEncodeMs = now
+                                var jpeg: ByteArray? = null
+                                var img: Image? = null
+                                try {
+                                    img = c.getOutputImage(outIdx)
+                                    if (img != null) {
+                                        jpeg = encodeYuvImageToJpeg(img)
+                                    } else {
+                                        val ob = c.getOutputBuffer(outIdx)
+                                        if (ob != null && info.size > 0) {
+                                            jpeg = encodeOutputBufferToJpeg(ob, info, c.outputFormat)
+                                        }
+                                    }
+                                } catch (_: Throwable) {
+                                } finally {
+                                    try { img?.close() } catch (_: Throwable) {}
+                                }
+                                if (!loggedFirstVideoOut) {
+                                    loggedFirstVideoOut = true
+                                    CrashReporter.crumb("RTMP($slotId) FirstVideoOutput img=${img != null} jpeg=${jpeg?.size ?: 0}")
+                                }
+                                if (jpeg != null && jpeg.isNotEmpty()) {
+                                    if (!loggedFirstJpeg) {
+                                        loggedFirstJpeg = true
+                                        CrashReporter.crumb("RTMP($slotId) FirstJpegReady ${jpeg.size}B")
+                                    }
+                                    synchronized(jpegLock) {
+                                        latestJpeg = jpeg
+                                        latestJpegSeq += 1L
+                                        jpegLock.notifyAll()
+                                    }
+                                }
+                            }
+                        }
+                        c.releaseOutputBuffer(outIdx, hasSurface)
+                    }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = c.outputFormat
                         val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
                         val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        CrashReporter.crumb("MediaCodec($slotId) OutFmtChanged ${w}x${h}")
                         if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
                             videoWidth = w
                             videoHeight = h
@@ -1135,7 +1276,8 @@ class RtmpSlotServer(
                     else -> break
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            CrashReporter.crumb("MediaCodec($slotId) feedErr: ${t.message}")
             releaseCodec()
         }
     }
