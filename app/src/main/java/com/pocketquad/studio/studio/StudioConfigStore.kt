@@ -24,7 +24,7 @@ data class SpeakerPreset(
 
 data class CameraSettings(
     var shootingMode: String = "video",
-    var resolutionKey: String = "1080p_16_9",
+    var resolutionKey: String = "4k_16_9",
     var fps: Int = 25,
     var exposureMode: String = "auto",
     var shutterDenom: Int = 50,

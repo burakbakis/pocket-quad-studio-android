@@ -42,12 +42,16 @@ class DjiUdpSession(
     var onTracking: ((Boolean, DumlCodec.TrackingBox?) -> Unit)? = null
 
     private val main = Handler(Looper.getMainLooper())
-    private val ioExec = Executors.newSingleThreadScheduledExecutor()
+    private val ioExec = Executors.newScheduledThreadPool(2)
     private var rxThread: Thread? = null
     private var sock: DatagramSocket? = null
     private var destAddr: InetAddress? = null
     private var loopFuture: ScheduledFuture<*>? = null
     private var trackPollFuture: ScheduledFuture<*>? = null
+    private var recRetryFuture: ScheduledFuture<*>? = null
+    @Volatile private var pendingRecTarget: Boolean? = null
+    @Volatile private var pendingRecAcked = false
+    @Volatile private var recAttempts = 0
 
     @Volatile var ready = false
         private set
@@ -95,6 +99,8 @@ class DjiUdpSession(
     @Volatile private var latestPitch = 0.0
     @Volatile private var latestVideoResCode: Int? = null
     @Volatile private var latestOrientation = DumlCodec.CameraOrientation.LANDSCAPE
+
+    fun currentResCode(): Int? = latestVideoResCode
 
     private var trackId = 1
     @Volatile private var trackingActive = false
@@ -243,7 +249,12 @@ class DjiUdpSession(
             }
 
             loopFuture = ioExec.scheduleAtFixedRate({ controlTick() }, 50, 50, TimeUnit.MILLISECONDS)
-            subscribeCameraTelemetry()
+            Thread({
+                try { subscribeCameraTelemetry() } catch (_: Throwable) {}
+            }, "dji-udp-sub-$slotId").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
@@ -352,15 +363,36 @@ class DjiUdpSession(
     }
 
     fun setRecording(start: Boolean) {
+        recRetryFuture?.cancel(false)
+        recRetryFuture = null
+        pendingRecTarget = start
+        pendingRecAcked = false
+        recAttempts = 0
         runIo {
             sendDuml(0x02, 0x02, byteArrayOf(if (start) 0x01 else 0x00), 0x01, 0, 2, if (start) "Camera REC START" else "Camera REC STOP")
         }
+        recRetryFuture = ioExec.scheduleAtFixedRate({
+            if (closed || pendingRecAcked || pendingRecTarget != start || recAttempts >= 4) {
+                recRetryFuture?.cancel(false)
+                recRetryFuture = null
+                return@scheduleAtFixedRate
+            }
+            recAttempts += 1
+            if (ready) {
+                sendDumlDirect(
+                    0x02, 0x02,
+                    byteArrayOf(if (start) 0x01 else 0x00),
+                    0x01, 0, 2,
+                    if (start) "Camera REC START retry#$recAttempts" else "Camera REC STOP retry#$recAttempts"
+                )
+            }
+        }, 160, 160, TimeUnit.MILLISECONDS)
     }
 
     fun setFrameRate(fps: Int) {
         val code = SetupCodec.FPS_MAP[fps] ?: 0x02
         runIo {
-            val res = latestVideoResCode ?: if (latestOrientation == DumlCodec.CameraOrientation.PORTRAIT) 0x42 else 0x0A
+            val res = latestVideoResCode ?: if (latestOrientation == DumlCodec.CameraOrientation.PORTRAIT) 0x44 else 0x10
             sendDuml(0x02, 0x18, byteArrayOf(res.toByte(), code.toByte(), 0x00, 0x00, 0x00), 0x01, 0, 2, "Set FPS -> ${fps}p")
         }
     }
@@ -503,6 +535,8 @@ class DjiUdpSession(
         ready = false
         loopFuture?.cancel(false)
         loopFuture = null
+        recRetryFuture?.cancel(false)
+        recRetryFuture = null
         stopTrackPolling()
         try { sock?.close() } catch (_: Throwable) {}
         sock = null
@@ -800,8 +834,20 @@ class DjiUdpSession(
             main.post { onTelemetry?.invoke(pos.yawDeg, pos.pitchDeg, pos.rollDeg) }
             return
         }
+        if (f.cmdSet == 0x02 && f.cmdId == 0x02 && (f.cmdType and 0x80) != 0) {
+            pendingRecAcked = true
+            recRetryFuture?.cancel(false)
+            recRetryFuture = null
+            log("Camera REC ACK (${if (pendingRecTarget == true) "START" else "STOP"})", f.payload)
+            return
+        }
         if (f.cmdSet == 0x02 && f.cmdId == 0x80 && f.payload.isNotEmpty()) {
             val rec = (f.payload[0].toInt() and 0x80) != 0
+            if (pendingRecTarget == rec) {
+                pendingRecAcked = true
+                recRetryFuture?.cancel(false)
+                recRetryFuture = null
+            }
             val elapsed = if (f.payload.size >= 31) DumlCodec.readU16LE(f.payload, 29) else null
             main.post { onCameraStatus?.invoke(rec, elapsed) }
             return

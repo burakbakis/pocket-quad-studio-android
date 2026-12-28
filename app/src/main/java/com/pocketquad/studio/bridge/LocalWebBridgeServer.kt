@@ -434,21 +434,28 @@ class LocalWebBridgeServer(
                             }
                             Thread.sleep(500)
                         }
-                        val camLatch = CountDownLatch(1)
-                        main.post {
-                            try {
-                                studio.connectRealCamera(slotId, name, model, resolvedIp)
-                                studio.camera(slotId)?.let { c ->
-                                    c.mac = mac.uppercase()
-                                    c.rssi = rssi
+                        val liveStreaming = studio.camera(slotId)?.streaming == true
+                        if (resolvedIp.isNullOrBlank() && !liveStreaming) {
+                            resOk = false
+                            errStr = "BLE Wi-Fi tamamlandi ancak kamera tablete (RTMP/IP) ulasamadi. Tablet ve kameranin ayni Wi-Fi aginda oldugunu kontrol edin."
+                            studio.log(slotId, "BLE:ERR", errStr!!)
+                        } else {
+                            val camLatch = CountDownLatch(1)
+                            main.post {
+                                try {
+                                    studio.connectRealCamera(slotId, name, model, resolvedIp)
+                                    studio.camera(slotId)?.let { c ->
+                                        c.mac = mac.uppercase()
+                                        c.rssi = rssi
+                                    }
+                                } catch (t: Throwable) {
+                                    CrashReporter.crumb("connectRealCamera error: ${t.message}")
+                                } finally {
+                                    camLatch.countDown()
                                 }
-                            } catch (t: Throwable) {
-                                CrashReporter.crumb("connectRealCamera error: ${t.message}")
-                            } finally {
-                                camLatch.countDown()
                             }
+                            camLatch.await(1500, TimeUnit.MILLISECONDS)
                         }
-                        camLatch.await(1500, TimeUnit.MILLISECONDS)
                     } catch (t: Throwable) {
                         CrashReporter.crumb("provision post-connect error: ${t.message}")
                     }
@@ -866,14 +873,7 @@ class LocalWebBridgeServer(
                     }
                 }
             }
-            "studio.lockStopAll" -> {
-                for (c in studio.cameras) {
-                    if (c.online && c.recording) studio.toggleRecord(c.id, false)
-                }
-                if (studio.cameras.any { it.online && it.tabletRecording }) {
-                    studio.togglePcRecordAll()
-                }
-            }
+            "studio.lockStopAll" -> studio.lockStopAll()
             "studio.refreshAll" -> { studio.refreshHostIp(true); studio.onStateChanged?.invoke() }
             "studio.resetSystem" -> studio.resetSystem()
 
