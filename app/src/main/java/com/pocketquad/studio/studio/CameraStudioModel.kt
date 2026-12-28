@@ -1469,13 +1469,18 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             co.put("pcRecording", c.tabletRecording)
             co.put("pcBytes", c.tabletRecBytes)
             co.put("pcSeconds", c.tabletRecSeconds)
-            co.put("orientation", c.orientation.label)
+            co.put("orientation", if (c.orientation == DumlCodec.CameraOrientation.PORTRAIT) "portrait" else "landscape")
             co.put("activeTrack", c.activeTrack)
             co.put("trackBox", JSONObject().apply {
                 put("x", c.trackBox.x); put("y", c.trackBox.y); put("w", c.trackBox.w); put("h", c.trackBox.h)
             })
-            co.put("focusMode", c.focusMode.label)
-            co.put("afTrackMode", c.afTrackMode.label)
+            co.put("focusMode", if (c.focusMode == DumlCodec.FocusMode.SINGLE) "af-s" else "af-c")
+            co.put("afTrackMode", when (c.afTrackMode) {
+                DumlCodec.FocusTrackMode.PRIORITY -> "face"
+                DumlCodec.FocusTrackMode.SHOWCASE -> "showcase"
+                DumlCodec.FocusTrackMode.LOCK -> "lock"
+                else -> "default"
+            })
             co.put("audioLevel", c.audioLevel)
             co.put("audioPeak", c.audioPeak)
             co.put("audioDb", c.audioDb)
