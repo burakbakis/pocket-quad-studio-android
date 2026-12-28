@@ -640,7 +640,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         val thumbPath = if (!thumbnailDataUrl.isNullOrBlank() && thumbnailDataUrl.startsWith("data:image/")) {
             configStore.saveSpeakerThumbnailDataUrl(key, thumbnailDataUrl) ?: speakerPresets[key]?.thumbnailPath
         } else {
-            val liveBmp = onCaptureBitmapRequest?.invoke(2) ?: renderFallbackSnapshot(cam2)
+            val rtmpBmp = rtmp.latestJpeg(2)?.let { jpg ->
+                try { android.graphics.BitmapFactory.decodeByteArray(jpg, 0, jpg.size) } catch (_: Throwable) { null }
+            }
+            val liveBmp = onCaptureBitmapRequest?.invoke(2) ?: rtmpBmp ?: renderFallbackSnapshot(cam2)
             configStore.saveSpeakerThumbnail(key, liveBmp) ?: speakerPresets[key]?.thumbnailPath
         }
         val preset = SpeakerPreset(

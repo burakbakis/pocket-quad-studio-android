@@ -85,6 +85,7 @@ class DjiUdpSession(
     private data class PresetSlew(
         val pan: Double,
         val tilt: Double,
+        val startYaw: Double,
         val startedAtMs: Long,
         var lastProgressAtMs: Long,
         var yawCheckAtMs: Long,
@@ -340,6 +341,7 @@ class DjiUdpSession(
         presetTarget = PresetSlew(
             pan = normPan,
             tilt = tiltDeg,
+            startYaw = latestYaw,
             startedAtMs = now,
             lastProgressAtMs = now,
             yawCheckAtMs = now,
@@ -569,22 +571,21 @@ class DjiUdpSession(
         val now = System.currentTimeMillis()
 
         val txLag = (((lastTxSeq - peerAckedTxSeq) and 0xFFFF) / 8)
-        if (txLag > 18) {
+        if (txLag > 24) {
             if (lagHighSinceMs == 0L) lagHighSinceMs = now
         } else {
             lagHighSinceMs = 0L
         }
-        if ((lastHeartbeatReplyAtMs > 0L && now - lastHeartbeatReplyAtMs > 6500L) ||
-            (lagHighSinceMs > 0L && now - lagHighSinceMs > 3000L)
-        ) {
-            log("UDP/9004 kilitlendi (lag=$txLag) — yenileniyor")
+        val hbSilent = if (lastHeartbeatReplyAtMs > 0L) (now - lastHeartbeatReplyAtMs) else 0L
+        if (hbSilent > 15000L || (lagHighSinceMs > 0L && now - lagHighSinceMs > 4500L)) {
+            log("UDP/9004 kilitlendi (lag=$txLag, hb=${hbSilent}ms) — yenileniyor")
             close()
             main.post { onStale?.invoke() }
             return
         }
 
         if (tick % 4 == 0 && now - lastAckTxAtMs >= 150L) sendAck()
-        if (tick % 20 == 0) {
+        if (tick % 20 == 0 && txLag < 12) {
             sendDuml(0x04, 0x50, GIMBAL_HEARTBEAT, 0x04, 0, 2)
             sendDuml(0x00, 0x88, APP_PRESENCE, 0x08, 1, 2)
         }
@@ -612,12 +613,15 @@ class DjiUdpSession(
                 target.lastProgressAtMs = now
             }
 
+            var movedFromStart = abs(latestYaw - target.startYaw)
+            if (movedFromStart > 180.0) movedFromStart = 360.0 - movedFromStart
+            val warmupActive = movedFromStart < 3.0 && (now - target.startedAtMs) < 750L
             var dYaw = abs(latestYaw - target.yawCheckDeg)
             if (dYaw > 180.0) dYaw = 360.0 - dYaw
-            if (dYaw >= 1.8 || abs(yawErr) <= 6.0) {
+            if (warmupActive || dYaw >= 1.5 || abs(yawErr) <= 10.0) {
                 target.yawCheckDeg = latestYaw
                 target.yawCheckAtMs = now
-            } else if (!target.reversedYaw && now - target.yawCheckAtMs >= 350L) {
+            } else if (!target.reversedYaw && now - target.yawCheckAtMs >= 380L) {
                 target.reversedYaw = true
                 target.forceYawSign = if (yawErr >= 0.0) -1 else 1
                 target.yawCheckDeg = latestYaw
@@ -629,17 +633,17 @@ class DjiUdpSession(
                 return
             }
 
-            val arrived = abs(yawErr) < 1.1 && abs(pitchErr) < 1.1
+            val arrived = abs(yawErr) < 0.9 && abs(pitchErr) < 0.9
             val elapsed = now - target.startedAtMs
-            val stalled = (target.reversedYaw || abs(yawErr) <= 6.0) && (now - target.lastProgressAtMs) > 1800L
-            if (arrived || elapsed > 10500L || stalled) {
+            val stalled = (target.reversedYaw || abs(yawErr) <= 6.0) && (now - target.lastProgressAtMs) > 2600L
+            if (arrived || elapsed > 11000L || stalled) {
                 presetTarget = null
                 sendJoystickValues(0.0, 0.0)
             } else {
-                val pMag = if (abs(yawErr) >= 12.0) 1.0 else maxOf(0.10, (abs(yawErr) / 12.0).pow(1.35))
-                val tMag = if (abs(pitchErr) >= 8.0) 1.0 else maxOf(0.10, (abs(pitchErr) / 8.0).pow(1.35))
-                val pNorm = if (abs(yawErr) < 1.1) 0.0 else sign(yawErr) * pMag
-                val tNorm = if (abs(pitchErr) < 1.1) 0.0 else sign(pitchErr) * tMag
+                val pMag = if (abs(yawErr) >= 22.0) 1.0 else maxOf(0.02, (abs(yawErr) / 22.0).pow(1.45))
+                val tMag = if (abs(pitchErr) >= 14.0) 1.0 else maxOf(0.02, (abs(pitchErr) / 14.0).pow(1.45))
+                val pNorm = if (abs(yawErr) < 0.9) 0.0 else sign(yawErr) * pMag
+                val tNorm = if (abs(pitchErr) < 0.9) 0.0 else sign(pitchErr) * tMag
                 sendJoystickValues(pNorm, tNorm, maxSpan = 523)
             }
             return

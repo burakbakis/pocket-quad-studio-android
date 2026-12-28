@@ -1767,22 +1767,24 @@
       });
     });
     const captureCam2Thumb = () => {
+      const direct = activeCtx.captureStreamThumb?.(2);
+      if (direct) return direct;
       const cam2 = getCam(2);
       if (!cam2?.online) return null;
-      const srcCanvas = root.querySelector('.ray-top-mon [data-mon-canvas="2"]');
+      const srcCanvas = root.querySelector('.ray-top-mon [data-mon-canvas="2"]') || root.querySelector('[data-mon-canvas="2"]');
       if (!srcCanvas || srcCanvas.width < 8 || srcCanvas.height < 8) return null;
       try {
-        const maxSide = 360;
+        const maxSide = 260;
         const scale = Math.min(1, maxSide / Math.max(srcCanvas.width, srcCanvas.height));
-        const tw = Math.max(16, Math.round(srcCanvas.width * scale));
-        const th = Math.max(16, Math.round(srcCanvas.height * scale));
+        const tw = Math.max(24, Math.round(srcCanvas.width * scale));
+        const th = Math.max(24, Math.round(srcCanvas.height * scale));
         const tmp = document.createElement('canvas');
         tmp.width = tw;
         tmp.height = th;
         const tctx = tmp.getContext('2d');
         tctx.drawImage(srcCanvas, 0, 0, tw, th);
-        const url = tmp.toDataURL('image/jpeg', 0.78);
-        return url && url.length <= 115000 ? url : null;
+        const url = tmp.toDataURL('image/jpeg', 0.74);
+        return url && url.length <= 140000 ? url : null;
       } catch {
         return null;
       }
@@ -1792,10 +1794,19 @@
         ev.stopPropagation();
         const k = b.dataset.speakerSave;
         const thumbnail = captureCam2Thumb();
+        if (thumbnail) {
+          const card = b.closest('[data-speaker-recall]');
+          const thumbImg = card?.querySelector(`[data-speaker-thumb="${k}"]`);
+          if (thumbImg) {
+            thumbImg.setAttribute('src', thumbnail);
+            thumbImg.classList.remove('hidden');
+            card.classList.add('has-thumb');
+          }
+        }
         activeCtx.sendWs({
           type: 'speaker.set',
           slotKey: k,
-          ...(thumbnail ? { coords: { thumbnail } } : {}),
+          ...(thumbnail ? { thumbnail, coords: { thumbnail } } : {}),
         });
         activeCtx.toast(thumbnail ? `Konum ${k} ve kamera karesi kaydedildi` : `Konum ${k} Kamera 2 açısından kaydedildi`);
       });

@@ -938,7 +938,9 @@ class LocalWebBridgeServer(
             "speaker.set" -> {
                 val slotKey = msg.optString("slotKey", "A")
                 val coords = msg.optJSONObject("coords")
-                val thumb = msg.optString("thumbnail", "").ifBlank { null }
+                val thumb = msg.optString("thumbnail", "")
+                    .ifBlank { coords?.optString("thumbnail", "") ?: "" }
+                    .ifBlank { null }
                 studio.setSpeakerPreset(
                     slotKey = slotKey,
                     panOverride = if (coords?.has("pan") == true) coords.optDouble("pan") else null,

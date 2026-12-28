@@ -133,6 +133,25 @@
     }
   }
 
+  function captureStreamThumb(camId) {
+    const img = streamPool[Number(camId)];
+    if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+    try {
+      const maxSide = 260;
+      const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const tw = Math.max(24, Math.round(img.naturalWidth * scale));
+      const th = Math.max(24, Math.round(img.naturalHeight * scale));
+      const c = document.createElement('canvas');
+      c.width = tw;
+      c.height = th;
+      c.getContext('2d').drawImage(img, 0, 0, tw, th);
+      const url = c.toDataURL('image/jpeg', 0.74);
+      return url && url.length <= 140000 ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
   const els = {
     stage: document.getElementById('psdStage'),
     vectorScreensHost: document.getElementById('vectorScreensHost'),
@@ -564,6 +583,7 @@
         openPatternModal,
         getActiveScreen: () => activeScreen,
         drawStreamCover,
+        captureStreamThumb,
         triggerRejiMarker,
         togglePgmFullscreen,
         refreshDiskInfo,
