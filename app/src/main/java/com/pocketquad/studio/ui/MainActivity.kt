@@ -46,7 +46,7 @@ class MainActivity : AppCompatActivity() {
             uiHandler.post {
                 val txt = unseenCrashReport
                 unseenCrashReport = null
-                CrashReporter.showDialog(this@MainActivity, "Canli Log & Tani Raporu (v2.0.5)", txt)
+                CrashReporter.showDialog(this@MainActivity, "Canli Log & Tani Raporu (v2.0.6)", txt)
             }
         }
 
@@ -62,7 +62,7 @@ class MainActivity : AppCompatActivity() {
         CrashReporter.install(applicationContext)
         unseenCrashReport = CrashReporter.consumeUnseenCrash(applicationContext)
         CrashReporter.markSessionStart(applicationContext)
-        CrashReporter.crumb("MainActivity.onCreate (v2.0.5)")
+        CrashReporter.crumb("MainActivity.onCreate (v2.0.6)")
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -150,7 +150,7 @@ class MainActivity : AppCompatActivity() {
                           var btn = document.createElement('button');
                           btn.id = 'apkDiagPill';
                           btn.type = 'button';
-                          btn.textContent = ${if (hasCrash) "'v2.0.5 · ÇÖKME / LOG'" else "'v2.0.5 · CANLI LOG'"};
+                          btn.textContent = ${if (hasCrash) "'v2.0.6 · ÇÖKME / LOG'" else "'v2.0.6 · CANLI LOG'"};
                           btn.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:99999;padding:5px 10px;border-radius:999px;font:700 11px/1.2 monospace;cursor:pointer;border:1px solid ${if (hasCrash) "#ef4444" else "rgba(56,189,248,.55)"};background:${if (hasCrash) "rgba(185,28,28,.94)" else "rgba(11,17,28,.88)"};color:#f8fafc;box-shadow:0 2px 8px rgba(0,0,0,.45);';
                           btn.onclick = function(){ if (window.AndroidDiag) window.AndroidDiag.openReport(); };
                           document.body && document.body.appendChild(btn);

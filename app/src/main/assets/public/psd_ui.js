@@ -52,6 +52,28 @@
   let camVuMap = { 1: { level: 0, db: -60 }, 2: { level: 0, db: -60 }, 3: { level: 0, db: -60 }, 4: { level: 0, db: -60 } };
   let dockManualShownOnKok = false;
   const FORM_STORAGE_KEY = 'pqs_kok_inputs_v1';
+  const BAKIS_DEFAULT_WIFI_PASS = '99cccccccc';
+  let passUserEdited = false;
+  let lastAutoPassSsid = '';
+
+  function maybeAutoFillBakisPassword(ssid, forceReset = false) {
+    if (!els.kokPassInput) return;
+    const clean = String(ssid || '').trim();
+    if (!/bakis/i.test(clean)) {
+      if (forceReset) lastAutoPassSsid = '';
+      return;
+    }
+    if (forceReset) {
+      passUserEdited = false;
+      els.kokPassInput.value = BAKIS_DEFAULT_WIFI_PASS;
+      lastAutoPassSsid = clean;
+      return;
+    }
+    if (!passUserEdited && (!els.kokPassInput.value || lastAutoPassSsid !== clean) && document.activeElement !== els.kokPassInput) {
+      els.kokPassInput.value = BAKIS_DEFAULT_WIFI_PASS;
+      lastAutoPassSsid = clean;
+    }
+  }
 
   // Single-socket shared MJPEG decoder pool (attached offscreen so Chromium keeps multipart streams decoding)
   const streamPool = { 1: null, 2: null, 3: null, 4: null };
@@ -557,6 +579,7 @@
     if (state) {
       els.bleProtocolMeta.textContent = `BLE 0xFFF0 • UDP:9004 • ${state.hostIp || '127.0.0.1'}`;
       setInputIfIdle(els.kokSsidInput, state.ssid || '');
+      maybeAutoFillBakisPassword(els.kokSsidInput.value, false);
       setInputIfIdle(els.kokRecDirInput, state.recordingsDir || '');
 
       els.kokSlotPills.querySelectorAll('.slot-pill').forEach((btn) => {
@@ -1124,6 +1147,10 @@
     }
   });
 
+  els.kokPassInput.addEventListener('input', () => {
+    passUserEdited = true;
+  });
+
   els.togglePassBtn.addEventListener('click', () => {
     const show = els.kokPassInput.type === 'password';
     els.kokPassInput.type = show ? 'text' : 'password';
@@ -1156,12 +1183,24 @@
     if (!item) return;
     const chosen = item.dataset.ssid;
     els.kokSsidInput.value = chosen;
+    maybeAutoFillBakisPassword(chosen, true);
     sendWs({ type: 'studio.setSsid', ssid: chosen });
     els.wifiModal.classList.add('hidden');
     toast(`Wi-Fi SSID seçildi: ${chosen}`);
   });
+  els.kokSsidInput.addEventListener('input', () => {
+    const v = els.kokSsidInput.value.trim();
+    if (/bakis/i.test(v) && lastAutoPassSsid !== v) {
+      maybeAutoFillBakisPassword(v, true);
+    } else if (!/bakis/i.test(v)) {
+      lastAutoPassSsid = '';
+    }
+  });
   els.kokSsidInput.addEventListener('change', () => {
     const v = els.kokSsidInput.value.trim();
+    if (/bakis/i.test(v) && lastAutoPassSsid !== v) {
+      maybeAutoFillBakisPassword(v, true);
+    }
     if (v) sendWs({ type: 'studio.setSsid', ssid: v });
   });
   els.wifiCloseBtn.addEventListener('click', () => els.wifiModal.classList.add('hidden'));
@@ -1419,9 +1458,13 @@
 
   try {
     const savedForm = JSON.parse(localStorage.getItem(FORM_STORAGE_KEY) || '{}');
-    if (savedForm.password) els.kokPassInput.value = savedForm.password;
+    if (savedForm.password) {
+      els.kokPassInput.value = savedForm.password;
+      passUserEdited = true;
+    }
     if (savedForm.manualIp) els.kokManualIpInput.value = savedForm.manualIp;
   } catch {}
+  maybeAutoFillBakisPassword(els.kokSsidInput.value, false);
 
   // ==================== 5-SECOND INTRO SPLASH (FIRST LAUNCH ONLY) ====================
   (function initIntroSplash() {
