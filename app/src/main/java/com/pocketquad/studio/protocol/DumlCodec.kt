@@ -246,6 +246,15 @@ object DumlCodec {
             payload = byteArrayOf(0x01, 0x01, 0x1A, 0x00, 0x01, 0x01)
         )
 
+    fun buildStopLiveStreamPacket(seq: Int = 1): ByteArray =
+        buildPacket(
+            target = Subsystem.TRANSCODER,
+            seq = seq,
+            cmdSet = CmdSet.SETTINGS,
+            cmdId = 0x8E,
+            payload = byteArrayOf(0x01, 0x01, 0x1A, 0x00, 0x01, 0x00)
+        )
+
     // MARK: - Telemetry Subscriptions, ActiveTrack, AutoFocus
 
     fun buildSubscribePayload(key: String, subId: Long = 0x69DF): ByteArray {

@@ -1067,7 +1067,7 @@
           } else {
             if (macKey) seqStatusByMac[macKey] = { state: 'connecting', text: `🔄 K${slotId} yayın/kontrol bekleniyor...` };
             renderDevicesList();
-            const chk = await waitForSlotReady(slotId, 4500);
+            const chk = await waitForSlotReady(slotId, 9500);
             if (chk.ready) {
               okCount += 1;
               const infoTxt = chk.cam?.streaming ? 'Canlı RTMP' : `IP: ${chk.cam?.ip || out.ip}`;

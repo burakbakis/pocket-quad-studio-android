@@ -13,8 +13,11 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -24,7 +27,32 @@ import java.net.NetworkInterface
 import java.util.UUID
 
 object NetworkInterfaceHelper {
+    fun isValidIpv4(ip: String?): Boolean {
+        if (ip.isNullOrBlank()) return false
+        val parts = ip.trim().split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true } && !ip.startsWith("127.") && !ip.startsWith("169.254.")
+    }
+
+    @Suppress("DEPRECATION")
     fun localWiFiIPv4(context: Context): String? {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val net = cm?.activeNetwork
+                val lp = if (net != null) cm.getLinkProperties(net) else null
+                if (lp != null) {
+                    val v4s = lp.linkAddresses.mapNotNull { it.address as? Inet4Address }
+                        .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    val site = v4s.firstOrNull { it.isSiteLocalAddress } ?: v4s.firstOrNull()
+                    if (site?.hostAddress != null && isValidIpv4(site.hostAddress)) {
+                        return site.hostAddress
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
         try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val ipInt = wm?.connectionInfo?.ipAddress ?: 0
@@ -36,7 +64,7 @@ object NetworkInterfaceHelper {
                     (ipInt ushr 16) and 0xFF,
                     (ipInt ushr 24) and 0xFF
                 )
-                if (ip != "0.0.0.0" && !ip.startsWith("169.254.")) return ip
+                if (isValidIpv4(ip)) return ip
             }
         } catch (_: Throwable) {
         }
@@ -52,8 +80,10 @@ object NetworkInterfaceHelper {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val host = addr.hostAddress ?: continue
-                        if (host.startsWith("169.254.")) continue
-                        if (iface.name.startsWith("wlan")) return host
+                        if (!isValidIpv4(host)) continue
+                        if (iface.name.startsWith("wlan") || iface.name.startsWith("ap") || iface.name.startsWith("swlan") || iface.name.startsWith("eth")) {
+                            return host
+                        }
                         if (fallback == null) fallback = host
                     }
                 }
@@ -240,7 +270,10 @@ class DjiBleProvisioner(private val context: Context) {
         pin: String = "5160",
         completion: (BleProvisionResult) -> Unit
     ) {
-        val btDev = devicesMap[device.address] ?: adapter?.getRemoteDevice(device.address)
+        val addr = device.address.trim().uppercase()
+        val btDev = devicesMap[addr] ?: devicesMap[device.address] ?: if (addr.isNotBlank()) {
+            try { adapter?.getRemoteDevice(addr) } catch (_: Throwable) { null }
+        } else null
         if (btDev == null) {
             completion(BleProvisionResult(false, device.name, device.model, device.address, emptyList(), "BLE cihazi bulunamadi"))
             return
@@ -265,13 +298,13 @@ class DjiBleProvisioner(private val context: Context) {
 
             val steps = listOf(
                 Step("SetPairingPIN", DumlCodec.buildPairingPinPacket(pin = pin, seq = nextSeq()), DumlCodec.CmdSet.WIFI, 0x45, 5000L),
-                Step("PrepareStage1", DumlCodec.buildPrepareStreamStage1Packet(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0xE1, 4000L),
-                Step("PrepareStage2", DumlCodec.buildPrepareStreamStage2Packet(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0x8E, 4000L),
-                Step("ConnectToWiFi", DumlCodec.buildWifiConnectPacket(ssid, password, nextSeq()), DumlCodec.CmdSet.WIFI, 0x47, 14000L),
-                Step("ConfigureStreaming", DumlCodec.buildConfigureStreamingPacket(rtmpUrl, bitrateKbps, fps, resolution, nextSeq()), DumlCodec.CmdSet.TRANSCODER, 0x78, 5000L),
-                Step("StartLiveStream", DumlCodec.buildStartLiveStreamPacket(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0x8E, 5000L)
+                Step("PrepareStage1", DumlCodec.buildPrepareStreamStage1Packet(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0xE1, 4500L),
+                Step("PrepareStage2", DumlCodec.buildPrepareStreamStage2Packet(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0x8E, 4500L),
+                Step("ConnectToWiFi", DumlCodec.buildWifiConnectPacket(ssid, password, nextSeq()), DumlCodec.CmdSet.WIFI, 0x47, 24000L),
+                Step("ConfigureStreaming", DumlCodec.buildConfigureStreamingPacket(rtmpUrl, bitrateKbps, fps, resolution, nextSeq()), DumlCodec.CmdSet.TRANSCODER, 0x78, 5500L),
+                Step("StartLiveStream", DumlCodec.buildStartLiveStreamPacket(seq = nextSeq()), DumlCodec.CmdSet.SETTINGS, 0x8E, 5500L)
             )
-            runSteps(0, steps, mutableListOf(), device, completion)
+            runSteps(0, steps, mutableListOf(), device, wifiError = null, completion = completion)
         }
     }
 
@@ -290,6 +323,7 @@ class DjiBleProvisioner(private val context: Context) {
         steps: List<Step>,
         acks: MutableList<String>,
         device: DiscoveredBleCamera,
+        wifiError: String?,
         completion: (BleProvisionResult) -> Unit
     ) {
         if (provisionCancelled) {
@@ -298,11 +332,16 @@ class DjiBleProvisioner(private val context: Context) {
             return
         }
         if (idx >= steps.size) {
-            onProvisionProgress?.invoke("Pocket 3 RTMP baglantisi baslatiliyor (4 sn bekleniyor)...")
+            if (wifiError != null) {
+                closeGatt()
+                completion(BleProvisionResult(false, device.name, device.model, device.address, acks, wifiError))
+                return
+            }
+            onProvisionProgress?.invoke("Pocket 3 RTMP baglantisi baslatiliyor (3.5 sn bekleniyor)...")
             main.postDelayed({
                 closeGatt()
                 completion(BleProvisionResult(true, device.name, device.model, device.address, acks, null))
-            }, 4000L)
+            }, 3500L)
             return
         }
 
@@ -311,8 +350,10 @@ class DjiBleProvisioner(private val context: Context) {
         onDumlLog?.invoke("BLE TX: ${step.name}", step.pkt)
 
         waitForReply(step.cmdSet, step.cmdId, requireAck = true, timeoutMs = step.timeoutMs) { reply ->
+            var nextWifiError = wifiError
             if (reply != null) {
-                acks.add("${step.name}:${DumlCodec.formatHex(reply.payload)}")
+                val hex = DumlCodec.formatHex(reply.payload)
+                acks.add("${step.name}:$hex")
                 onDumlLog?.invoke("BLE RX: ${step.name} OK", reply.payload)
 
                 if (step.cmdSet == DumlCodec.CmdSet.WIFI && step.cmdId == 0x45 &&
@@ -325,15 +366,37 @@ class DjiBleProvisioner(private val context: Context) {
                         } else {
                             onDumlLog?.invoke("BLE RX: 07/46 onay zaman asimi", ByteArray(0))
                         }
-                        main.postDelayed({ runSteps(idx + 1, steps, acks, device, completion) }, 150L)
+                        main.postDelayed({ runSteps(idx + 1, steps, acks, device, nextWifiError, completion) }, 150L)
                     }
                     return@waitForReply
+                }
+
+                if (step.name == "PrepareStage1" && reply.payload.isNotEmpty() && (reply.payload[0].toInt() and 0xFF) != 0x00) {
+                    val stopPkt = DumlCodec.buildStopLiveStreamPacket(nextSeq())
+                    onDumlLog?.invoke("BLE TX: StopLiveStream retry", stopPkt)
+                    enqueueWrite(stopPkt)
+                    main.postDelayed({ runSteps(idx + 1, steps, acks, device, nextWifiError, completion) }, 300L)
+                    return@waitForReply
+                }
+
+                if (step.cmdSet == DumlCodec.CmdSet.WIFI && step.cmdId == 0x47) {
+                    val nonZero = reply.payload.any { it.toInt() != 0 }
+                    if (nonZero) {
+                        nextWifiError = "Kamera Wi-Fi agina baglanamadi (${DumlCodec.formatHex(reply.payload)}). Sifreyi ve 2.4/5GHz kanalini kontrol edin."
+                    }
                 }
             } else {
                 acks.add("${step.name}:TIMEOUT")
                 onDumlLog?.invoke("BLE RX: ${step.name} TIMEOUT", ByteArray(0))
+                if (step.name == "PrepareStage1") {
+                    val stopPkt = DumlCodec.buildStopLiveStreamPacket(nextSeq())
+                    enqueueWrite(stopPkt)
+                }
+                if (step.cmdSet == DumlCodec.CmdSet.WIFI && step.cmdId == 0x47) {
+                    nextWifiError = "Wi-Fi baglanti yaniti zaman asimina ugradi (07/47 TIMEOUT)."
+                }
             }
-            main.postDelayed({ runSteps(idx + 1, steps, acks, device, completion) }, 150L)
+            main.postDelayed({ runSteps(idx + 1, steps, acks, device, nextWifiError, completion) }, 150L)
         }
 
         enqueueWrite(step.pkt)
@@ -346,12 +409,19 @@ class DjiBleProvisioner(private val context: Context) {
         return cur
     }
 
+    private var gattConnectAttempt = 0
+
     private fun connectAndDiscover(device: BluetoothDevice, completion: (Boolean, String?) -> Unit) {
         connectCallback = completion
+        gattConnectAttempt = 0
+        startConnectGatt(device)
+    }
+
+    private fun startConnectGatt(device: BluetoothDevice) {
+        connectTimeoutRunnable?.let { main.removeCallbacks(it) }
         val r = Runnable { finishDiscovery(false, "BLE baglanti zaman asimi") }
         connectTimeoutRunnable = r
         main.postDelayed(r, 12000L)
-
         activeGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
@@ -368,17 +438,24 @@ class DjiBleProvisioner(private val context: Context) {
         pumpWriteQueue(gatt, ch)
     }
 
+    @Suppress("DEPRECATION")
     private fun pumpWriteQueue(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
         if (writingInFlight) return
         val next = writeQueue.removeFirstOrNull() ?: return
         writingInFlight = true
-        ch.writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+        val wt = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
-        ch.value = next
-        if (!gatt.writeCharacteristic(ch)) {
+        val started = if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeCharacteristic(ch, next, wt) == BluetoothStatusCodes.SUCCESS
+        } else {
+            ch.writeType = wt
+            ch.value = next
+            gatt.writeCharacteristic(ch)
+        }
+        if (!started) {
             writingInFlight = false
         }
     }
@@ -430,7 +507,16 @@ class DjiBleProvisioner(private val context: Context) {
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (gatt === activeGatt) {
+                        val dev = gatt.device
+                        val stillConnecting = connectCallback != null
                         closeGatt()
+                        if (stillConnecting && status == 133 && gattConnectAttempt == 0 && !provisionCancelled && dev != null) {
+                            gattConnectAttempt += 1
+                            main.postDelayed({
+                                if (!provisionCancelled && connectCallback != null) startConnectGatt(dev)
+                            }, 450L)
+                            return@post
+                        }
                         finishDiscovery(false, "BLE baglantisi koptu (status=$status)")
                         val pending = ackHandler
                         if (pending != null) {
@@ -476,8 +562,14 @@ class DjiBleProvisioner(private val context: Context) {
                     gatt.setCharacteristicNotification(nCh, true)
                     val desc = nCh.getDescriptor(CCCD_UUID)
                     if (desc != null) {
-                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        gatt.writeDescriptor(desc)
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            @Suppress("DEPRECATION")
+                            gatt.writeDescriptor(desc)
+                        }
                     } else {
                         main.postDelayed({ finishDiscovery(true, null) }, 350L)
                     }

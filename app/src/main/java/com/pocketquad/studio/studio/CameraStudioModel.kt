@@ -1410,6 +1410,40 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         }
     }
 
+    fun probePocket3IpOnSubnet(hostIpVal: String, excludedIps: Set<String> = emptySet()): String? {
+        if (!NetworkInterfaceHelper.isValidIpv4(hostIpVal)) return null
+        val dot = hostIpVal.lastIndexOf('.')
+        if (dot <= 0) return null
+        val prefix = hostIpVal.substring(0, dot)
+        val selfOctet = hostIpVal.substring(dot + 1).toIntOrNull()
+        val foundIp = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val exec = java.util.concurrent.Executors.newFixedThreadPool(32)
+        val latch = java.util.concurrent.CountDownLatch(254)
+        for (i in 1..254) {
+            val candidate = "$prefix.$i"
+            if (i == selfOctet || candidate in excludedIps) {
+                latch.countDown()
+                continue
+            }
+            exec.execute {
+                try {
+                    if (foundIp.get() == null) {
+                        java.net.Socket().use { s ->
+                            s.connect(java.net.InetSocketAddress(candidate, 7001), 350)
+                            foundIp.compareAndSet(null, candidate)
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        try { latch.await(1800, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
+        exec.shutdownNow()
+        return foundIp.get()
+    }
+
     fun toSnapshotJson(): JSONObject {
         val root = JSONObject()
         root.put("ssid", ssid)

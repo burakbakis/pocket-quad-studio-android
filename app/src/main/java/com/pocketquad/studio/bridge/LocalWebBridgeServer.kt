@@ -317,6 +317,18 @@ class LocalWebBridgeServer(
                     sock.close(); return
                 }
 
+                if (!com.pocketquad.studio.protocol.NetworkInterfaceHelper.isValidIpv4(studio.hostIp)) {
+                    val msg = "Tablet Wi-Fi/Hotspot IP adresi alinamadi (${studio.hostIp}). Tableti Wi-Fi agina baglayin."
+                    studio.log(slotId, "BLE:ERR", msg)
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", false)
+                        put("error", msg)
+                        put("wifiWarning", msg)
+                        put("state", studio.toSnapshotJson())
+                    })
+                    sock.close(); return
+                }
+
                 val devObj = body.optJSONObject("device") ?: JSONObject()
                 val mac = devObj.optString("mac", devObj.optString("address", ""))
                 val name = devObj.optString("name", "OsmoPocket3")
@@ -345,17 +357,25 @@ class LocalWebBridgeServer(
                         latch.countDown()
                     }
                 }
-                latch.await(26000, TimeUnit.MILLISECONDS)
-
-                var resolvedIp = studio.lookupIpByMac(mac)
-                if (resOk && resolvedIp == null) {
-                    for (attempt in 0 until 6) {
-                        Thread.sleep(450)
-                        resolvedIp = studio.lookupIpByMac(mac) ?: studio.camera(slotId)?.ip
-                        if (resolvedIp != null) break
-                    }
+                val finished = latch.await(48000, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    resOk = false
+                    errStr = "BLE Wi-Fi yapilandirma zaman asimina ugradi (48s)."
                 }
+
+                var resolvedIp = studio.lookupIpByMac(mac) ?: studio.camera(slotId)?.ip
                 if (resOk) {
+                    val excludedIps = studio.cameras.filter { it.id != slotId && !it.ip.isNullOrBlank() }
+                        .mapNotNull { it.ip }.toSet()
+                    for (attempt in 0 until 12) {
+                        resolvedIp = studio.camera(slotId)?.ip ?: studio.lookupIpByMac(mac)
+                        if (resolvedIp != null) break
+                        if (attempt == 3 || attempt == 7) {
+                            resolvedIp = studio.probePocket3IpOnSubnet(studio.hostIp, excludedIps)
+                            if (resolvedIp != null) break
+                        }
+                        Thread.sleep(500)
+                    }
                     val camLatch = CountDownLatch(1)
                     main.post {
                         studio.connectRealCamera(slotId, name, model, resolvedIp)
@@ -366,6 +386,8 @@ class LocalWebBridgeServer(
                         camLatch.countDown()
                     }
                     camLatch.await(1500, TimeUnit.MILLISECONDS)
+                } else if (!errStr.isNullOrBlank()) {
+                    studio.log(slotId, "BLE:ERR", errStr!!)
                 }
 
                 sendJson(out, 200, JSONObject().apply {
@@ -375,6 +397,7 @@ class LocalWebBridgeServer(
                     put("mac", mac)
                     put("ip", resolvedIp ?: JSONObject.NULL)
                     put("error", errStr ?: JSONObject.NULL)
+                    if (!resOk && !errStr.isNullOrBlank()) put("wifiWarning", errStr)
                     put("state", studio.toSnapshotJson())
                 })
                 sock.close(); return
