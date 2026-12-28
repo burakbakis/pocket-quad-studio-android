@@ -796,7 +796,7 @@ class LocalWebBridgeServer(
                 studio.tapFocus(cid, cObj.optDouble("x", 0.5), cObj.optDouble("y", 0.5))
             }
             "camera.setting" -> {
-                val cid = if (msg.has("cameraId")) msg.optInt("cameraId") else null
+                val cid = if (msg.has("cameraId") && !msg.isNull("cameraId") && msg.opt("cameraId").toString() != "all") msg.optInt("cameraId") else null
                 val key = msg.optString("key", "")
                 val value = msg.opt("value")
                 if (key.isNotBlank() && value != null) studio.updateCameraSetting(cid, key, value)

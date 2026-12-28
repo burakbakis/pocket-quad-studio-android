@@ -18,7 +18,7 @@ android {
     }
 
     androidResources {
-        noCompress += "mp4"
+        noCompress.add("mp4")
     }
 
     buildTypes {
