@@ -10,6 +10,7 @@ import android.util.Base64
 import com.pocketquad.studio.protocol.DiscoveredBleCamera
 import com.pocketquad.studio.protocol.DumlCodec
 import com.pocketquad.studio.studio.CameraStudioModel
+import com.pocketquad.studio.studio.CrashReporter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -47,6 +48,13 @@ class LocalWebBridgeServer(
 
     private val wsClients = CopyOnWriteArrayList<WsClient>()
     @Volatile private var stateBroadcastPending = false
+    var onRequestPermissions: (() -> Unit)? = null
+
+    private fun ensureBlePermOrWarn(): String? {
+        if (studio.ble.hasBlePermissions()) return null
+        try { onRequestPermissions?.invoke() } catch (_: Throwable) {}
+        return "Bluetooth / Konum izni gerekli. Lutfen tablette cikan izin onayini verip tekrar deneyin."
+    }
 
     private val mimeTypes = mapOf(
         ".html" to "text/html; charset=utf-8",
@@ -220,6 +228,14 @@ class LocalWebBridgeServer(
                 sock.close(); return
             }
 
+            if (pathname == "/api/crash-history" && method == "GET") {
+                sendJson(out, 200, JSONObject().apply {
+                    put("ok", true)
+                    put("history", CrashReporter.readHistory(context))
+                })
+                sock.close(); return
+            }
+
             if (pathname == "/api/disk-info" && method == "GET") {
                 val targetPath = query["path"] ?: studio.rtmp.recordingsDir.absolutePath
                 sendJson(out, 200, getDiskInfo(targetPath))
@@ -248,14 +264,29 @@ class LocalWebBridgeServer(
             }
 
             if (pathname == "/api/ble/scan" && method == "POST") {
+                val permErr = ensureBlePermOrWarn()
+                if (permErr != null) {
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", false)
+                        put("error", permErr)
+                        put("devices", JSONArray())
+                        put("state", studio.toSnapshotJson())
+                    })
+                    sock.close(); return
+                }
                 val body = parseJson(bodyStr)
                 val sec = body.optDouble("timeoutSec", 5.0).coerceIn(2.0, 12.0)
                 val latch = CountDownLatch(1)
                 var scanned: List<DiscoveredBleCamera> = emptyList()
                 main.post {
-                    studio.ble.scan(sec) { list ->
-                        scanned = list
-                        studio.markBleScanResult(list)
+                    try {
+                        studio.ble.scan(sec) { list ->
+                            scanned = list
+                            studio.markBleScanResult(list)
+                            latch.countDown()
+                        }
+                    } catch (t: Throwable) {
+                        CrashReporter.crumb("ble.scan error: ${t.message}")
                         latch.countDown()
                     }
                 }
@@ -336,24 +367,43 @@ class LocalWebBridgeServer(
                 val rssi = devObj.optInt("rssi", -60)
                 val disc = DiscoveredBleCamera(mac, name, model, rssi)
 
+                val permErr = ensureBlePermOrWarn()
+                if (permErr != null) {
+                    studio.log(slotId, "BLE:ERR", permErr)
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", false)
+                        put("error", permErr)
+                        put("wifiWarning", permErr)
+                        put("state", studio.toSnapshotJson())
+                    })
+                    sock.close(); return
+                }
+
                 val latch = CountDownLatch(1)
                 var resOk = false
                 var errStr: String? = null
                 val rtmpUrl = studio.rtmp.rtmpUrl(studio.hostIp, slotId)
                 main.post {
-                    studio.rtmp.ensureListener(slotId)
-                    studio.ble.provisionWifi(
-                        device = disc,
-                        ssid = ssidVal,
-                        password = passVal,
-                        rtmpUrl = rtmpUrl,
-                        resolution = studio.streamResolution,
-                        bitrateKbps = studio.streamBitrateKbps,
-                        fps = studio.syncedFps,
-                        pin = pinVal
-                    ) { res ->
-                        resOk = res.ok
-                        errStr = res.error
+                    try {
+                        studio.rtmp.ensureListener(slotId)
+                        studio.ble.provisionWifi(
+                            device = disc,
+                            ssid = ssidVal,
+                            password = passVal,
+                            rtmpUrl = rtmpUrl,
+                            resolution = studio.streamResolution,
+                            bitrateKbps = studio.streamBitrateKbps,
+                            fps = studio.syncedFps,
+                            pin = pinVal
+                        ) { res ->
+                            resOk = res.ok
+                            errStr = res.error
+                            latch.countDown()
+                        }
+                    } catch (t: Throwable) {
+                        CrashReporter.crumb("ble.provisionWifi error: ${t.message}")
+                        resOk = false
+                        errStr = "BLE baglanti hatasi: ${t.message}"
                         latch.countDown()
                     }
                 }
@@ -365,27 +415,36 @@ class LocalWebBridgeServer(
 
                 var resolvedIp = studio.lookupIpByMac(mac) ?: studio.camera(slotId)?.ip
                 if (resOk) {
-                    val excludedIps = studio.cameras.filter { it.id != slotId && !it.ip.isNullOrBlank() }
-                        .mapNotNull { it.ip }.toSet()
-                    for (attempt in 0 until 12) {
-                        resolvedIp = studio.camera(slotId)?.ip ?: studio.lookupIpByMac(mac)
-                        if (resolvedIp != null) break
-                        if (attempt == 3 || attempt == 7) {
-                            resolvedIp = studio.probePocket3IpOnSubnet(studio.hostIp, excludedIps)
+                    try {
+                        val excludedIps = studio.cameras.filter { it.id != slotId && !it.ip.isNullOrBlank() }
+                            .mapNotNull { it.ip }.toSet()
+                        for (attempt in 0 until 12) {
+                            resolvedIp = studio.camera(slotId)?.ip ?: studio.lookupIpByMac(mac)
                             if (resolvedIp != null) break
+                            if (attempt == 3 || attempt == 7) {
+                                resolvedIp = studio.probePocket3IpOnSubnet(studio.hostIp, excludedIps)
+                                if (resolvedIp != null) break
+                            }
+                            Thread.sleep(500)
                         }
-                        Thread.sleep(500)
-                    }
-                    val camLatch = CountDownLatch(1)
-                    main.post {
-                        studio.connectRealCamera(slotId, name, model, resolvedIp)
-                        studio.camera(slotId)?.let { c ->
-                            c.mac = mac.uppercase()
-                            c.rssi = rssi
+                        val camLatch = CountDownLatch(1)
+                        main.post {
+                            try {
+                                studio.connectRealCamera(slotId, name, model, resolvedIp)
+                                studio.camera(slotId)?.let { c ->
+                                    c.mac = mac.uppercase()
+                                    c.rssi = rssi
+                                }
+                            } catch (t: Throwable) {
+                                CrashReporter.crumb("connectRealCamera error: ${t.message}")
+                            } finally {
+                                camLatch.countDown()
+                            }
                         }
-                        camLatch.countDown()
+                        camLatch.await(1500, TimeUnit.MILLISECONDS)
+                    } catch (t: Throwable) {
+                        CrashReporter.crumb("provision post-connect error: ${t.message}")
                     }
-                    camLatch.await(1500, TimeUnit.MILLISECONDS)
                 } else if (!errStr.isNullOrBlank()) {
                     studio.log(slotId, "BLE:ERR", errStr!!)
                 }
@@ -404,8 +463,23 @@ class LocalWebBridgeServer(
             }
 
             if (pathname == "/api/slider/scan" && method == "POST") {
+                val permErr = ensureBlePermOrWarn()
+                if (permErr != null) {
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", false)
+                        put("error", permErr)
+                        put("slider", studio.toSnapshotJson().optJSONObject("slider"))
+                    })
+                    sock.close(); return
+                }
                 val latch = CountDownLatch(1)
-                main.post { studio.sliderBle.scan(3500L) { latch.countDown() } }
+                main.post {
+                    try {
+                        studio.sliderBle.scan(3500L) { latch.countDown() }
+                    } catch (_: Throwable) {
+                        latch.countDown()
+                    }
+                }
                 latch.await(4500, TimeUnit.MILLISECONDS)
                 val snap = studio.toSnapshotJson()
                 sendJson(out, 200, JSONObject().apply {
@@ -416,9 +490,26 @@ class LocalWebBridgeServer(
             }
 
             if (pathname == "/api/slider/connect" && method == "POST") {
+                val permErr = ensureBlePermOrWarn()
+                if (permErr != null) {
+                    val snap = studio.toSnapshotJson()
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", false)
+                        put("error", permErr)
+                        put("slider", snap.optJSONObject("slider"))
+                        put("state", snap)
+                    })
+                    sock.close(); return
+                }
                 val body = parseJson(bodyStr)
                 val mac = body.optString("mac", "").ifBlank { null }
-                main.post { studio.sliderBle.connect(mac) }
+                main.post {
+                    try {
+                        studio.sliderBle.connect(mac)
+                    } catch (t: Throwable) {
+                        CrashReporter.crumb("slider.connect error: ${t.message}")
+                    }
+                }
                 val deadline = System.currentTimeMillis() + 3500L
                 while (System.currentTimeMillis() < deadline && !studio.sliderBle.state.connected) {
                     Thread.sleep(200)
@@ -698,7 +789,13 @@ class LocalWebBridgeServer(
                     0x09 -> client.sendPong(payload)
                     0x01 -> {
                         val txt = String(payload, Charsets.UTF_8)
-                        main.post { handleWsAction(txt) }
+                        main.post {
+                            try {
+                                handleWsAction(txt)
+                            } catch (t: Throwable) {
+                                CrashReporter.crumb("WS action error: ${t.message}")
+                            }
+                        }
                     }
                 }
             }

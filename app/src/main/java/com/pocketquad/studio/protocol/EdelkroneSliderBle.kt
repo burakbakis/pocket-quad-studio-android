@@ -1,5 +1,6 @@
 package com.pocketquad.studio.protocol
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -9,13 +10,16 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -185,7 +189,33 @@ class EdelkroneSliderBle(private val context: Context) {
     private fun adapter(): BluetoothAdapter? =
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
+    private fun hasBlePermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 31) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasBleConnectPerm(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 31) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else true
+    }
+
+    private fun safeDeviceName(dev: BluetoothDevice): String? {
+        if (!hasBleConnectPerm()) return null
+        return try { dev.name } catch (_: SecurityException) { null } catch (_: Throwable) { null }
+    }
+
     fun scan(durationMs: Long = 3500L, onDone: (() -> Unit)? = null) {
+        if (!hasBlePermissions()) {
+            state.error = "Bluetooth / Konum izni verilmedi"
+            notifyState()
+            onDone?.invoke()
+            return
+        }
         val bt = adapter()
         val scanner = bt?.bluetoothLeScanner
         if (bt == null || !bt.isEnabled || scanner == null) {
@@ -200,19 +230,22 @@ class EdelkroneSliderBle(private val context: Context) {
 
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val dev = result.device ?: return
-                val nm = dev.name ?: result.scanRecord?.deviceName ?: ""
-                val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
-                val matches = nm.contains("Sldr", ignoreCase = true) ||
-                    nm.contains("Slider", ignoreCase = true) ||
-                    uuids.any { it in SERVICE_UUIDS }
-                if (!matches) return
-                found[dev.address] = ScannedSlider(
-                    name = if (nm.isNotBlank()) nm else "SliderONE V2",
-                    mac = dev.address,
-                    rssi = result.rssi,
-                    device = dev
-                )
+                try {
+                    val dev = result.device ?: return
+                    val nm = result.scanRecord?.deviceName ?: safeDeviceName(dev) ?: ""
+                    val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
+                    val matches = nm.contains("Sldr", ignoreCase = true) ||
+                        nm.contains("Slider", ignoreCase = true) ||
+                        uuids.any { it in SERVICE_UUIDS }
+                    if (!matches) return
+                    found[dev.address] = ScannedSlider(
+                        name = if (nm.isNotBlank()) nm else "SliderONE V2",
+                        mac = dev.address,
+                        rssi = result.rssi,
+                        device = dev
+                    )
+                } catch (_: Throwable) {
+                }
             }
         }
         try {
@@ -232,9 +265,17 @@ class EdelkroneSliderBle(private val context: Context) {
     }
 
     fun connect(mac: String? = null) {
+        if (!hasBleConnectPerm()) {
+            state.connecting = false
+            state.error = "Bluetooth baglanti izni verilmedi"
+            notifyState()
+            return
+        }
         val picked = if (mac != null) state.scanned.firstOrNull { it.mac == mac } else state.scanned.firstOrNull()
         val bt = adapter()
-        val device = picked?.device ?: mac?.let { bt?.getRemoteDevice(it) }
+        val device = picked?.device ?: mac?.let {
+            try { bt?.getRemoteDevice(it) } catch (_: Throwable) { null }
+        }
         if (device == null) {
             scan(3000L) {
                 val first = state.scanned.firstOrNull()
@@ -247,7 +288,7 @@ class EdelkroneSliderBle(private val context: Context) {
             }
             return
         }
-        connectDevice(device, picked?.name ?: device.name ?: "SliderONE V2")
+        connectDevice(device, picked?.name ?: safeDeviceName(device) ?: "SliderONE V2")
     }
 
     private fun connectDevice(device: BluetoothDevice, displayName: String) {
@@ -261,51 +302,71 @@ class EdelkroneSliderBle(private val context: Context) {
 
         val cb = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
+                try {
+                    if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        state.connected = false
+                        state.connecting = false
+                        state.moving = false
+                        state.error = "Baglanti koptu ($status)"
+                        notifyState()
+                        return
+                    }
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        g.discoverServices()
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        state.connected = false
+                        state.connecting = false
+                        state.moving = false
+                        notifyState()
+                    }
+                } catch (t: Throwable) {
                     state.connected = false
                     state.connecting = false
                     state.moving = false
-                    state.error = "Baglanti koptu ($status)"
-                    notifyState()
-                    return
-                }
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    g.discoverServices()
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    state.connected = false
-                    state.connecting = false
-                    state.moving = false
+                    state.error = "Slider BLE hatasi: ${t.message}"
                     notifyState()
                 }
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                if (status != BluetoothGatt.GATT_SUCCESS) {
+                try {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        state.connecting = false
+                        state.error = "Servis kesfi hatasi"
+                        notifyState()
+                        return
+                    }
+                    var wChar: BluetoothGattCharacteristic? = null
+                    var rChar: BluetoothGattCharacteristic? = null
+                    for (svc in g.services) {
+                        svc.getCharacteristic(DATA_WRITE_UUID)?.let { wChar = it }
+                        svc.getCharacteristic(DATA_READ_UUID)?.let { rChar = it }
+                    }
+                    if (wChar == null || rChar == null) {
+                        state.connecting = false
+                        state.error = "Edelkrone DATA servisi bulunamadi"
+                        notifyState()
+                        return
+                    }
+                    writeChar = wChar
+                    g.setCharacteristicNotification(rChar, true)
+                    val desc = rChar?.getDescriptor(CCCD_UUID)
+                    if (desc != null) {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            g.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            @Suppress("DEPRECATION")
+                            g.writeDescriptor(desc)
+                        }
+                    } else {
+                        markBleReady()
+                    }
+                } catch (t: Throwable) {
                     state.connecting = false
-                    state.error = "Servis kesfi hatasi"
+                    state.error = "Servis/CCCD hatasi: ${t.message}"
                     notifyState()
-                    return
-                }
-                var wChar: BluetoothGattCharacteristic? = null
-                var rChar: BluetoothGattCharacteristic? = null
-                for (svc in g.services) {
-                    svc.getCharacteristic(DATA_WRITE_UUID)?.let { wChar = it }
-                    svc.getCharacteristic(DATA_READ_UUID)?.let { rChar = it }
-                }
-                if (wChar == null || rChar == null) {
-                    state.connecting = false
-                    state.error = "Edelkrone DATA servisi bulunamadi"
-                    notifyState()
-                    return
-                }
-                writeChar = wChar
-                g.setCharacteristicNotification(rChar, true)
-                val desc = rChar?.getDescriptor(CCCD_UUID)
-                if (desc != null) {
-                    desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    g.writeDescriptor(desc)
-                } else {
-                    markBleReady()
                 }
             }
 
@@ -322,6 +383,7 @@ class EdelkroneSliderBle(private val context: Context) {
 
             @Deprecated("Deprecated in Java")
             override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                @Suppress("DEPRECATION")
                 characteristic.value?.let { handleReply(it) }
             }
 
@@ -330,10 +392,17 @@ class EdelkroneSliderBle(private val context: Context) {
             }
         }
 
-        gatt = if (Build.VERSION.SDK_INT >= 23) {
-            device.connectGatt(context, false, cb, BluetoothDevice.TRANSPORT_LE)
-        } else {
-            device.connectGatt(context, false, cb)
+        gatt = try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                device.connectGatt(context, false, cb, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, false, cb)
+            }
+        } catch (t: Throwable) {
+            state.connecting = false
+            state.error = "Slider BLE baglanamadi: ${t.message}"
+            notifyState()
+            null
         }
     }
 
@@ -485,14 +554,24 @@ class EdelkroneSliderBle(private val context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun drainNextWriteLocked() {
         val g = gatt ?: return
         val wc = writeChar ?: return
         val next = writeQueue.removeFirstOrNull() ?: return
         writeInFlight = true
-        wc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        wc.value = next
-        if (!g.writeCharacteristic(wc)) {
+        val ok = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(wc, next, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+            } else {
+                wc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                wc.value = next
+                g.writeCharacteristic(wc)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        if (!ok) {
             writeInFlight = false
         }
     }

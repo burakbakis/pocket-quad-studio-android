@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.View
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -44,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
         studio = CameraStudioModel(applicationContext)
         webBridge = LocalWebBridgeServer(applicationContext, studio, 3840)
+        webBridge.onRequestPermissions = { uiHandler.post { ensureRuntimePermissions() } }
         webBridge.start()
 
         webView = WebView(this).apply {
@@ -57,7 +59,15 @@ class MainActivity : AppCompatActivity() {
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    CrashReporter.crumb("WebView render process gone (didCrash=${detail?.didCrash()})")
+                    uiHandler.postDelayed({
+                        try { view?.loadUrl("http://127.0.0.1:3840/") } catch (_: Throwable) {}
+                    }, 350L)
+                    return true
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onConsoleMessage(cm: ConsoleMessage?): Boolean {
                     if (cm != null && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {

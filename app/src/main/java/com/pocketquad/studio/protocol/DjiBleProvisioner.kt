@@ -1,5 +1,6 @@
 package com.pocketquad.studio.protocol
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -15,12 +16,14 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -162,7 +165,41 @@ class DjiBleProvisioner(private val context: Context) {
     private val rxStream = ByteArrayOutputStream()
     private var seq = 1
 
+    fun hasBlePermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 31) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasBleConnectPerm(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 31) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun safeDeviceName(dev: BluetoothDevice): String? {
+        if (!hasBleConnectPerm()) return null
+        return try {
+            dev.name
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun scan(durationSec: Double = 4.0, completion: (List<DiscoveredBleCamera>) -> Unit) {
+        if (!hasBlePermissions()) {
+            isScanning = false
+            onScanStateChanged?.invoke()
+            completion(emptyList())
+            return
+        }
         val adp = adapter
         val scanner = adp?.bluetoothLeScanner
         if (adp == null || !adp.isEnabled || scanner == null) {
@@ -179,32 +216,35 @@ class DjiBleProvisioner(private val context: Context) {
 
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val dev = result.device ?: return
-                val name = result.scanRecord?.deviceName ?: dev.name ?: return
-                val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
-                val matchesDji = uuids.contains(SERVICE_UUID) ||
-                    name.contains("Osmo", ignoreCase = true) ||
-                    name.contains("Pocket", ignoreCase = true) ||
-                    name.contains("DJI", ignoreCase = true)
-                if (!matchesDji) return
+                try {
+                    val dev = result.device ?: return
+                    val name = result.scanRecord?.deviceName ?: safeDeviceName(dev) ?: return
+                    val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
+                    val matchesDji = uuids.contains(SERVICE_UUID) ||
+                        name.contains("Osmo", ignoreCase = true) ||
+                        name.contains("Pocket", ignoreCase = true) ||
+                        name.contains("DJI", ignoreCase = true)
+                    if (!matchesDji) return
 
-                main.post {
-                    devicesMap[dev.address] = dev
-                    val item = DiscoveredBleCamera(
-                        address = dev.address,
-                        name = name,
-                        model = if (name.contains("P4", true) || name.contains("Pocket4", true)) "P4 PRO" else "P3",
-                        rssi = result.rssi
-                    )
-                    val idx = discovered.indexOfFirst { it.address == item.address }
-                    val isNew = idx < 0
-                    if (isNew) discovered.add(item) else discovered[idx] = item
+                    main.post {
+                        devicesMap[dev.address] = dev
+                        val item = DiscoveredBleCamera(
+                            address = dev.address,
+                            name = name,
+                            model = if (name.contains("P4", true) || name.contains("Pocket4", true)) "P4 PRO" else "P3",
+                            rssi = result.rssi
+                        )
+                        val idx = discovered.indexOfFirst { it.address == item.address }
+                        val isNew = idx < 0
+                        if (isNew) discovered.add(item) else discovered[idx] = item
 
-                    val now = System.currentTimeMillis()
-                    if (isNew || (now - lastListPushMs) >= 450L) {
-                        lastListPushMs = now
-                        onDevicesUpdated?.invoke()
+                        val now = System.currentTimeMillis()
+                        if (isNew || (now - lastListPushMs) >= 450L) {
+                            lastListPushMs = now
+                            onDevicesUpdated?.invoke()
+                        }
                     }
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -222,6 +262,7 @@ class DjiBleProvisioner(private val context: Context) {
             } catch (_: Throwable) {
                 isScanning = false
                 scanCallback = null
+                scanCompletion = null
                 onScanStateChanged?.invoke()
                 completion(emptyList())
                 return
@@ -270,6 +311,10 @@ class DjiBleProvisioner(private val context: Context) {
         pin: String = "5160",
         completion: (BleProvisionResult) -> Unit
     ) {
+        if (!hasBleConnectPerm()) {
+            completion(BleProvisionResult(false, device.name, device.model, device.address, emptyList(), "Bluetooth baglanti izni (BLUETOOTH_CONNECT) verilmedi"))
+            return
+        }
         val addr = device.address.trim().uppercase()
         val btDev = devicesMap[addr] ?: devicesMap[device.address] ?: if (addr.isNotBlank()) {
             try { adapter?.getRemoteDevice(addr) } catch (_: Throwable) { null }
@@ -422,7 +467,22 @@ class DjiBleProvisioner(private val context: Context) {
         val r = Runnable { finishDiscovery(false, "BLE baglanti zaman asimi") }
         connectTimeoutRunnable = r
         main.postDelayed(r, 12000L)
-        activeGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        if (!hasBleConnectPerm()) {
+            finishDiscovery(false, "Bluetooth baglanti izni (BLUETOOTH_CONNECT) verilmedi")
+            return
+        }
+        activeGatt = try {
+            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (se: SecurityException) {
+            finishDiscovery(false, "Bluetooth izni eksik: ${se.message}")
+            return
+        } catch (t: Throwable) {
+            finishDiscovery(false, "BLE connectGatt hatasi: ${t.message}")
+            return
+        }
+        if (activeGatt == null) {
+            finishDiscovery(false, "BLE GATT baslatilamadi")
+        }
     }
 
     private fun enqueueWrite(data: ByteArray) {
@@ -448,12 +508,16 @@ class DjiBleProvisioner(private val context: Context) {
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
-        val started = if (Build.VERSION.SDK_INT >= 33) {
-            gatt.writeCharacteristic(ch, next, wt) == BluetoothStatusCodes.SUCCESS
-        } else {
-            ch.writeType = wt
-            ch.value = next
-            gatt.writeCharacteristic(ch)
+        val started = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                gatt.writeCharacteristic(ch, next, wt) == BluetoothStatusCodes.SUCCESS
+            } else {
+                ch.writeType = wt
+                ch.value = next
+                gatt.writeCharacteristic(ch)
+            }
+        } catch (_: Throwable) {
+            false
         }
         if (!started) {
             writingInFlight = false
@@ -501,132 +565,170 @@ class DjiBleProvisioner(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             main.post {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    if (!gatt.requestMtu(247)) {
-                        gatt.discoverServices()
-                    }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    if (gatt === activeGatt) {
-                        val dev = gatt.device
-                        val stillConnecting = connectCallback != null
-                        closeGatt()
-                        if (stillConnecting && status == 133 && gattConnectAttempt == 0 && !provisionCancelled && dev != null) {
-                            gattConnectAttempt += 1
-                            main.postDelayed({
-                                if (!provisionCancelled && connectCallback != null) startConnectGatt(dev)
-                            }, 450L)
-                            return@post
+                try {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        val mtuOk = try { gatt.requestMtu(247) } catch (_: Throwable) { false }
+                        if (!mtuOk) {
+                            if (!gatt.discoverServices()) {
+                                finishDiscovery(false, "BLE servis kesfi baslatilamadi")
+                            }
                         }
-                        finishDiscovery(false, "BLE baglantisi koptu (status=$status)")
-                        val pending = ackHandler
-                        if (pending != null) {
-                            ackTimeoutRunnable?.let { main.removeCallbacks(it) }
-                            ackTimeoutRunnable = null
-                            ackHandler = null
-                            notifyWaiter = null
-                            pending(null)
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        if (gatt === activeGatt) {
+                            val dev = gatt.device
+                            val stillConnecting = connectCallback != null
+                            closeGatt()
+                            if (stillConnecting && status == 133 && gattConnectAttempt == 0 && !provisionCancelled && dev != null) {
+                                gattConnectAttempt += 1
+                                main.postDelayed({
+                                    if (!provisionCancelled && connectCallback != null) startConnectGatt(dev)
+                                }, 450L)
+                                return@post
+                            }
+                            finishDiscovery(false, "BLE baglantisi koptu (status=$status)")
+                            val pending = ackHandler
+                            if (pending != null) {
+                                ackTimeoutRunnable?.let { main.removeCallbacks(it) }
+                                ackTimeoutRunnable = null
+                                ackHandler = null
+                                notifyWaiter = null
+                                pending(null)
+                            }
                         }
                     }
+                } catch (t: Throwable) {
+                    closeGatt()
+                    finishDiscovery(false, "BLE baglanti hatasi: ${t.message}")
                 }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             main.post {
-                if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
-                    negotiatedMtu = mtu
+                try {
+                    if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                        negotiatedMtu = mtu
+                    }
+                    if (!gatt.discoverServices()) {
+                        finishDiscovery(false, "BLE servis kesfi baslatilamadi")
+                    }
+                } catch (t: Throwable) {
+                    finishDiscovery(false, "BLE servis hatasi: ${t.message}")
                 }
-                gatt.discoverServices()
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             main.post {
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    finishDiscovery(false, "Servis kesfi basarisiz ($status)")
-                    return@post
-                }
-                val svc = gatt.getService(SERVICE_UUID)
-                if (svc == null) {
-                    finishDiscovery(false, "0xFFF0 servisi bulunamadi")
-                    return@post
-                }
-                writeChar = svc.getCharacteristic(WRITE_UUID)
-                notifyChar = svc.getCharacteristic(NOTIFY_UUID)
-                if (writeChar == null) {
-                    finishDiscovery(false, "0xFFF5 karakteristigi yok")
-                    return@post
-                }
-                val nCh = notifyChar
-                if (nCh != null) {
-                    gatt.setCharacteristicNotification(nCh, true)
-                    val desc = nCh.getDescriptor(CCCD_UUID)
-                    if (desc != null) {
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                try {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        finishDiscovery(false, "Servis kesfi basarisiz ($status)")
+                        return@post
+                    }
+                    val svc = gatt.getService(SERVICE_UUID)
+                    if (svc == null) {
+                        finishDiscovery(false, "0xFFF0 servisi bulunamadi")
+                        return@post
+                    }
+                    writeChar = svc.getCharacteristic(WRITE_UUID)
+                    notifyChar = svc.getCharacteristic(NOTIFY_UUID)
+                    if (writeChar == null) {
+                        finishDiscovery(false, "0xFFF5 karakteristigi yok")
+                        return@post
+                    }
+                    val nCh = notifyChar
+                    if (nCh != null) {
+                        gatt.setCharacteristicNotification(nCh, true)
+                        val desc = nCh.getDescriptor(CCCD_UUID)
+                        if (desc != null) {
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                                @Suppress("DEPRECATION")
+                                gatt.writeDescriptor(desc)
+                            }
                         } else {
-                            @Suppress("DEPRECATION")
-                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            @Suppress("DEPRECATION")
-                            gatt.writeDescriptor(desc)
+                            main.postDelayed({ finishDiscovery(true, null) }, 350L)
                         }
                     } else {
-                        main.postDelayed({ finishDiscovery(true, null) }, 350L)
+                        finishDiscovery(true, null)
                     }
-                } else {
-                    finishDiscovery(true, null)
+                } catch (t: Throwable) {
+                    finishDiscovery(false, "BLE karakteristigi hatasi: ${t.message}")
                 }
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             main.post {
-                if (descriptor.uuid == CCCD_UUID) {
-                    main.postDelayed({ finishDiscovery(true, null) }, 350L)
+                try {
+                    if (descriptor.uuid == CCCD_UUID) {
+                        main.postDelayed({ finishDiscovery(true, null) }, 350L)
+                    }
+                } catch (_: Throwable) {
                 }
             }
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             main.post {
-                writingInFlight = false
-                val ch = writeChar ?: return@post
-                pumpWriteQueue(gatt, ch)
+                try {
+                    writingInFlight = false
+                    val ch = writeChar ?: return@post
+                    pumpWriteQueue(gatt, ch)
+                } catch (_: Throwable) {
+                    writingInFlight = false
+                }
             }
         }
 
+        @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION")
             val chunk = characteristic.value ?: return
+            handleNotifyBytes(chunk)
+        }
+
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            handleNotifyBytes(value)
+        }
+
+        private fun handleNotifyBytes(chunk: ByteArray) {
             main.post {
-                rxStream.write(chunk)
-                val all = rxStream.toByteArray()
-                val frames = DumlCodec.scanFrames(all)
-                if (frames.isNotEmpty()) {
-                    rxStream.reset()
-                } else if (all.size > 2048) {
-                    rxStream.reset()
-                }
-                for (frame in frames) {
-                    if (frame.cmdSet == DumlCodec.CmdSet.WIFI && frame.cmdId == 0x46 && (frame.cmdType and 0x80) == 0) {
-                        val ack = DumlCodec.buildPacket(
-                            target = DumlCodec.Subsystem.WIFI,
-                            seq = frame.seq,
-                            cmdType = 0x80,
-                            cmdSet = DumlCodec.CmdSet.WIFI,
-                            cmdId = 0x46,
-                            payload = byteArrayOf(0x00)
-                        )
-                        enqueueWrite(ack)
+                try {
+                    rxStream.write(chunk)
+                    val all = rxStream.toByteArray()
+                    val frames = DumlCodec.scanFrames(all)
+                    if (frames.isNotEmpty()) {
+                        rxStream.reset()
+                    } else if (all.size > 2048) {
+                        rxStream.reset()
                     }
-                    val waiter = notifyWaiter
-                    val pending = ackHandler
-                    if (waiter != null && pending != null && waiter(frame)) {
-                        ackTimeoutRunnable?.let { main.removeCallbacks(it) }
-                        ackTimeoutRunnable = null
-                        ackHandler = null
-                        notifyWaiter = null
-                        pending(frame)
+                    for (frame in frames) {
+                        if (frame.cmdSet == DumlCodec.CmdSet.WIFI && frame.cmdId == 0x46 && (frame.cmdType and 0x80) == 0) {
+                            val ack = DumlCodec.buildPacket(
+                                target = DumlCodec.Subsystem.WIFI,
+                                seq = frame.seq,
+                                cmdType = 0x80,
+                                cmdSet = DumlCodec.CmdSet.WIFI,
+                                cmdId = 0x46,
+                                payload = byteArrayOf(0x00)
+                            )
+                            enqueueWrite(ack)
+                        }
+                        val waiter = notifyWaiter
+                        val pending = ackHandler
+                        if (waiter != null && pending != null && waiter(frame)) {
+                            ackTimeoutRunnable?.let { main.removeCallbacks(it) }
+                            ackTimeoutRunnable = null
+                            ackHandler = null
+                            notifyWaiter = null
+                            pending(frame)
+                        }
                     }
+                } catch (_: Throwable) {
                 }
             }
         }
