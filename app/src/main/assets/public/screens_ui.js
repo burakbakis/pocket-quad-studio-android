@@ -32,7 +32,7 @@
   const CAM_TITLES = {
     1: 'KAMERA 1 - GENEL TAKİP',
     2: 'KAMERA 2 - YAKIN TAKİP',
-    3: 'KAMERA 3 - GENEL',
+    3: 'SEYİRCİ',
     4: 'KAMERA 4 - RAY',
   };
 
@@ -458,7 +458,7 @@
     const camId = activeCtx?.state?.syncAllControl ? (activeCtx?.state?.selectedCameraId || 2) : ui.kkSelectedCam;
     const leftMonitor = monitorCardHtml({
       slotId: camId,
-      label: CAM_TITLES[camId] || `KAMERA ${camId}`,
+      label: CAM_TITLES[camId] || (Number(camId) === 3 ? 'SEYİRCİ' : `KAMERA ${camId}`),
       ratio: fmt,
       ratioHead: { left: '9:16 DİKEY ÖNİZLEME', right: `${resLbl} • ${fps} FPS` },
       trackHud: true,
@@ -477,7 +477,7 @@
               ${[1, 2, 3, 4].map((id) => `
                 <div class="seg-btn kk-cam-pill ${ui.kkSourceCam === id ? 'is-source' : ''}" role="button" tabindex="0" data-kk-cam="${id}">
                   <input type="checkbox" class="kk-cam-chk" data-kk-src-chk="${id}" ${ui.kkSourceCam === id ? 'checked' : ''} title="Diğer kameralara kopyalanacak referans kamera seçimi" aria-label="Kamera ${id} referans seçimi" />
-                  <span>KAMERA ${id}</span>
+                  <span>${id === 3 ? 'SEYİRCİ' : `KAMERA ${id}`}</span>
                 </div>`).join('')}
               <button type="button" class="seg-btn" data-kk-cam="all">TÜMÜ</button>
             </div>
@@ -602,13 +602,13 @@
   }
 
   function buildSesMixHtml(fmt, fps) {
-    const subRoles = { 1: 'GENEL TAKİP', 2: 'YAKIN TAKİP', 3: 'GENEL', 4: 'RAY' };
+    const subRoles = { 1: 'GENEL TAKİP', 2: 'YAKIN TAKİP', 3: 'KAMERA 3', 4: 'RAY' };
     const strips = [1, 2, 3, 4].map((id) => {
       const db = ui.mix.gains[id];
       return `
         <div class="mix-strip" data-mix-ch="${id}">
           <div class="mix-strip-head">
-            <span class="ch">KAMERA ${id}</span>
+            <span class="ch">${id === 3 ? 'SEYİRCİ' : `KAMERA ${id}`}</span>
             <span class="sub">${subRoles[id]}</span>
           </div>
           <div class="mix-strip-body">
@@ -849,7 +849,7 @@
               <button type="button" class="vec-btn green" data-reji-act="start">YAYINI BAŞLAT</button>
               <button type="button" class="vec-btn red" data-reji-act="stop">YAYINI DURDUR</button>
               <button type="button" class="vec-btn teal" data-reji-act="rec_live">KAYIT + YAYIN</button>
-              <button type="button" class="vec-btn ${activeCtx?.state?.autoReji?.enabled ? 'cyan active' : ''}" id="rejiAutoBtn" data-reji-act="auto_reji" title="Konuşma esnasındaki kısa duraklamaları takip ederek ortalama 10 sn aralıkla otomatik kamera değiştirir">OTOMATİK REJİ</button>
+              <button type="button" class="vec-btn ${activeCtx?.state?.autoReji?.enabled ? 'cyan active' : ''}" id="rejiAutoBtn" data-reji-act="auto_reji" title="Konuşma esnasındaki kısa duraklamaları takip ederek Kamera 1, 2 ve 4 arasında ortalama 10 sn aralıkla otomatik geçiş yapar (Seyirci kamerası hariç)">OTOMATİK REJİ</button>
             </div>
           </div>
 
@@ -862,10 +862,10 @@
   }
 
   function buildRopHtml() {
-    const subRoles = { 1: 'KAMERA 1 GENEL', 2: 'KAMERA 2 YAKIN', 3: 'KAMERA 3 GENEL', 4: 'KAMERA 4 YAKIN' };
+    const subRoles = { 1: 'KAMERA 1 GENEL', 2: 'KAMERA 2 YAKIN', 3: 'SEYİRCİ', 4: 'KAMERA 4 YAKIN' };
     const cam1 = monitorCardHtml({ slotId: 1, label: 'KAMERA 1 GENEL', ratio: '16:9', trackHud: true });
     const cam2 = monitorCardHtml({ slotId: 2, label: 'KAMERA 2 YAKIN', ratio: '16:9', trackHud: true });
-    const cam3 = monitorCardHtml({ slotId: 3, label: 'KAMERA 3 GENEL', ratio: '9:16', trackHud: true });
+    const cam3 = monitorCardHtml({ slotId: 3, label: 'SEYİRCİ', ratio: '9:16', trackHud: true });
     const cam4 = monitorCardHtml({ slotId: 4, label: 'KAMERA 4 YAKIN', ratio: '9:16', trackHud: true });
 
     const audioRows = [1, 2, 3, 4].map((id) => `
@@ -1031,7 +1031,7 @@
         }
         if (topLbl) {
           topLbl.dataset.monLbl = String(kkCamId);
-          topLbl.textContent = CAM_TITLES[kkCamId] || `KAMERA ${kkCamId}`;
+          topLbl.textContent = CAM_TITLES[kkCamId] || (Number(kkCamId) === 3 ? 'SEYİRCİ' : `KAMERA ${kkCamId}`);
         }
         if (topRet) topRet.dataset.trackReticle = String(kkCamId);
         if (topBadge) topBadge.dataset.trackBadge = String(kkCamId);
@@ -1077,7 +1077,7 @@
         const hasSignalFault = !ui.activeSlide && (!wsOk || !st || !cam || !cam.online || streamDead || fpsDead);
         frame.classList.toggle('pgm-fault', hasSignalFault);
         const pgmLbl = frame.querySelector('[data-mon-lbl="pgm"]');
-        if (pgmLbl) pgmLbl.textContent = ui.activeSlide ? `SLAYT ${ui.activeSlide} CANLI` : `PGM CANLI • K${ui.pgmSlot} 📡`;
+        if (pgmLbl) pgmLbl.textContent = ui.activeSlide ? `SLAYT ${ui.activeSlide} CANLI` : `PGM CANLI • ${Number(ui.pgmSlot) === 3 ? 'SEYİRCİ' : `K${ui.pgmSlot}`} 📡`;
         const pgmMkBtn = frame.querySelector('[data-reji-marker-btn]');
         if (pgmMkBtn) {
           const mkCount = Number(st?.rejiMarkersCount || 0);
@@ -2145,7 +2145,7 @@
         } else if (a === 'auto_reji') {
           const nextAuto = !Boolean(activeCtx.state?.autoReji?.enabled);
           activeCtx.sendWs({ type: 'studio.autoReji', enabled: nextAuto });
-          activeCtx.toast(nextAuto ? 'Otomatik Reji AÇIK (~10 sn · duraklama takipli)' : 'Otomatik Reji KAPATILDI');
+          activeCtx.toast(nextAuto ? 'Otomatik Reji AÇIK (K1, K2, K4)' : 'Otomatik Reji KAPATILDI');
         }
       });
     });

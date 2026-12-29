@@ -1,5 +1,6 @@
 package com.pocketquad.studio.video
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
@@ -14,11 +15,14 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.view.Surface
 import com.pocketquad.studio.studio.CrashReporter
 import java.io.ByteArrayOutputStream
@@ -181,7 +185,7 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
 
     fun setRecordingsDir(path: String): File {
         val candidate = File(path.trim())
-        if (isDirWritable(candidate)) {
+        if (relativeDownloadsSubpath(candidate) != null || isDirWritable(candidate)) {
             recordingsDir = candidate
         }
         return recordingsDir
@@ -241,14 +245,97 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
             }
         }
 
-        fun defaultRecordingsRoot(context: Context): File {
-            val publicMovies = try {
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "PocketQuadStudio")
+        fun relativeDownloadsSubpath(dir: File?): String? {
+            if (dir == null || Build.VERSION.SDK_INT < 29) return null
+            val extRoot = Environment.getExternalStorageDirectory().absolutePath.replace('\\', '/').trimEnd('/')
+            val abs = dir.absolutePath.replace('\\', '/').trimEnd('/')
+            if (!abs.startsWith("$extRoot/")) return null
+            val rel = abs.substring(extRoot.length + 1).trimEnd('/')
+            return if (rel == "Download" || rel.startsWith("Download/") || rel == "Documents" || rel.startsWith("Documents/")) rel else null
+        }
+
+        fun insertMediaStoreDownload(
+            context: Context,
+            relPath: String,
+            fileName: String,
+            mimeType: String,
+            isPending: Boolean
+        ): Uri? {
+            if (Build.VERSION.SDK_INT < 29) return null
+            return try {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                    if (isPending) put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
             } catch (_: Throwable) {
                 null
             }
-            if (isDirWritable(publicMovies)) {
-                return publicMovies!!
+        }
+
+        fun writePublicXml(
+            context: Context,
+            dir: File,
+            fileName: String,
+            xmlContent: String,
+            fallbackSubdir: String
+        ): File? {
+            val relPath = relativeDownloadsSubpath(dir)
+            if (Build.VERSION.SDK_INT >= 29 && relPath != null) {
+                val uri = insertMediaStoreDownload(context, relPath, fileName, "text/xml", isPending = false)
+                if (uri != null) {
+                    try {
+                        context.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                            os.write(xmlContent.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
+                        return File(dir, fileName)
+                    } catch (_: Throwable) {
+                        try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                    }
+                }
+            }
+            val directFile = File(dir, fileName)
+            try {
+                dir.mkdirs()
+                directFile.writeText(xmlContent)
+                return directFile
+            } catch (_: Throwable) {
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val dlRel = "${Environment.DIRECTORY_DOWNLOADS}/PocketQuadStudio/$fallbackSubdir".trimEnd('/')
+                val uri = insertMediaStoreDownload(context, dlRel, fileName, "text/xml", isPending = false)
+                if (uri != null) {
+                    try {
+                        context.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                            os.write(xmlContent.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
+                        return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PocketQuadStudio/$fallbackSubdir/$fileName")
+                    } catch (_: Throwable) {}
+                }
+            }
+            return try {
+                val appDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, fallbackSubdir).apply { mkdirs() }
+                File(appDir, fileName).apply { writeText(xmlContent) }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun defaultRecordingsRoot(context: Context): File {
+            if (Build.VERSION.SDK_INT >= 29) {
+                return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PocketQuadStudio")
+            }
+            val publicDownloads = try {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PocketQuadStudio")
+            } catch (_: Throwable) {
+                null
+            }
+            if (isDirWritable(publicDownloads)) {
+                return publicDownloads!!
             }
             return File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir, "PocketQuadStudio").apply { mkdirs() }
         }
@@ -306,6 +393,8 @@ class RtmpSlotServer(
     // MediaMuxer MP4 recording
     private val muxLock = Any()
     private var muxer: MediaMuxer? = null
+    private var muxPfd: ParcelFileDescriptor? = null
+    private var muxMediaUri: Uri? = null
     private var muxTrackIdx = -1
     private var muxStarted = false
     private var recFile: File? = null
@@ -399,20 +488,42 @@ class RtmpSlotServer(
                     return@synchronized
                 }
                 val dir = targetDir ?: RtmpIngestManager.defaultRecordingsRoot(context)
-                dir.mkdirs()
                 val safe = cameraName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                 val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
-                val out = File(dir, "${safe}_$stamp.mp4")
-                if (out.exists()) out.delete()
+                val fileName = "${safe}_$stamp.mp4"
+                val out = File(dir, fileName)
 
                 try {
                     val fmt = MediaFormat.createVideoFormat("video/avc", maxOf(640, videoWidth), maxOf(360, videoHeight))
                     fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
                     fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-                    val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    val relPath = RtmpIngestManager.relativeDownloadsSubpath(dir)
+                    val m: MediaMuxer
+                    var pfd: ParcelFileDescriptor? = null
+                    var mediaUri: Uri? = null
+                    if (Build.VERSION.SDK_INT >= 29 && relPath != null) {
+                        val uri = RtmpIngestManager.insertMediaStoreDownload(context, relPath, fileName, "video/mp4", isPending = true)
+                        pfd = if (uri != null) context.contentResolver.openFileDescriptor(uri, "rw") else null
+                        if (uri != null && pfd != null) {
+                            mediaUri = uri
+                            m = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        } else {
+                            try { pfd?.close() } catch (_: Throwable) {}
+                            pfd = null
+                            dir.mkdirs()
+                            if (out.exists()) out.delete()
+                            m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        }
+                    } else {
+                        dir.mkdirs()
+                        if (out.exists()) out.delete()
+                        m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    }
                     val track = m.addTrack(fmt)
                     m.start()
                     muxer = m
+                    muxPfd = pfd
+                    muxMediaUri = mediaUri
                     muxTrackIdx = track
                     muxStarted = false
                     recFile = out
@@ -435,13 +546,24 @@ class RtmpSlotServer(
             synchronized(muxLock) {
                 val f = recFile
                 val m = muxer
+                val pfd = muxPfd
+                val uri = muxMediaUri
                 muxer = null
+                muxPfd = null
+                muxMediaUri = null
                 muxTrackIdx = -1
                 muxStarted = false
                 recFile = null
                 if (m != null) {
                     try { m.stop() } catch (_: Throwable) {}
                     try { m.release() } catch (_: Throwable) {}
+                }
+                try { pfd?.close() } catch (_: Throwable) {}
+                if (uri != null && Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        val cv = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                        context.contentResolver.update(uri, cv, null, null)
+                    } catch (_: Throwable) {}
                 }
                 main.post { completion?.invoke(f) }
             }

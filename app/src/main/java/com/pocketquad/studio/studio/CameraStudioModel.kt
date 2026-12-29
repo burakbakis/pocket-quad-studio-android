@@ -56,8 +56,8 @@ data class CameraFocusPoint(
 
 data class StudioCameraState(
     val id: Int,
-    var slotLabel: String = "Cam $id",
-    var name: String = "Cam $id",
+    var slotLabel: String = if (id == 3) "Seyirci" else "Cam $id",
+    var name: String = if (id == 3) "Seyirci" else "Cam $id",
     var customName: String? = null,
     var deviceName: String? = null,
     var model: String = if (id == 4) "P4 PRO" else "P3",
@@ -328,7 +328,16 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
 
     init {
         val savedDir = configStore.loadString("recordingsDir", "")
-        if (savedDir.isNotBlank()) rtmp.setRecordingsDir(savedDir)
+        if (savedDir.isNotBlank()) {
+            val norm = savedDir.replace('\\', '/').trimEnd('/')
+            if (android.os.Build.VERSION.SDK_INT >= 29 && norm.endsWith("/Movies/PocketQuadStudio")) {
+                val dlDir = com.pocketquad.studio.video.RtmpIngestManager.defaultRecordingsRoot(context)
+                rtmp.setRecordingsDir(dlDir.absolutePath)
+                saveStudioPrefs()
+            } else {
+                rtmp.setRecordingsDir(savedDir)
+            }
+        }
         loadKnownBleDevices()
         for (c in cameras) {
             val savedName = cameraNames[c.id]?.trim()
@@ -403,7 +412,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         } else {
             cameraNames.remove(slotId)
             c.customName = null
-            c.slotLabel = "Cam $slotId"
+            c.slotLabel = if (slotId == 3) "Seyirci" else "Cam $slotId"
             c.name = c.deviceName ?: c.slotLabel
         }
         configStore.saveCameraNames(cameraNames)
@@ -1417,7 +1426,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         onStateChanged?.invoke()
     }
 
-    private fun onlineAutoRejiIds(): List<Int> = cameras.filter { it.online }.map { it.id }
+    private fun onlineAutoRejiIds(): List<Int> = cameras.filter { it.online && it.id != 3 }.map { it.id }
 
     private fun stepAutoReji(dt: Double): Boolean {
         if (!autoRejiEnabled) return false
@@ -1490,8 +1499,8 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                     }
                 }
             }
-            exportRejiXml(rejiSessionDir?.absolutePath)
-            log(null, "ISO-REC", "ISO Kayit & Reji XML kaydedildi: ${lastSessionName ?: ""}")
+            val xmlOut = exportRejiXml(rejiSessionDir?.absolutePath)
+            log(null, "ISO-REC", "ISO Kayit & Reji XML kaydedildi: ${xmlOut.optString("filePath", lastSessionName ?: "")}")
         }
         onStateChanged?.invoke()
     }
@@ -1506,9 +1515,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
 
     fun exportRejiXml(targetDirPath: String? = null): JSONObject {
         val dir = if (!targetDirPath.isNullOrBlank()) File(targetDirPath) else (rejiSessionDir ?: rtmp.recordingsDir)
-        dir.mkdirs()
         val fileName = rejiXmlFileName ?: "reji_${SimpleDateFormat("yyyy_MM_dd_HHmm", Locale.US).format(Date())}.xml"
-        val outFile = File(dir, fileName)
         val fps = syncedFps
         val w = if (screenFormat == "9:16") 1080 else 1920
         val h = if (screenFormat == "9:16") 1920 else 1080
@@ -1526,7 +1533,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             val nextAt = if (i + 1 < cuts.size) cuts[i + 1].atMs else endMs
             val sF = maxOf(0L, ((cut.atMs - startMs) * fps) / 1000L)
             val eF = maxOf(sF + 1L, ((nextAt - startMs) * fps) / 1000L)
-            sb.append("<clipitem id=\"cut-$i\"><name>K${cut.cameraId}</name><start>$sF</start><end>$eF</end><in>$sF</in><out>$eF</out></clipitem>\n")
+            sb.append("<clipitem id=\"cut-$i\"><name>${if (cut.cameraId == 3) "SEYİRCİ (K3)" else "K${cut.cameraId}"}</name><start>$sF</start><end>$eF</end><in>$sF</in><out>$eF</out></clipitem>\n")
         }
         sb.append("</track></video></media>\n")
         for (m in rejiMarkers) {
@@ -1534,29 +1541,23 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             sb.append("<marker><name>${m.label}</name><comment>${m.note}</comment><in>$f</in><out>$f</out></marker>\n")
         }
         sb.append("</sequence>\n</xmeml>\n")
-        var finalFile = outFile
-        try {
-            dir.mkdirs()
-            outFile.writeText(sb.toString())
-        } catch (e: Throwable) {
-            val fallbackDir = File(
-                context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir,
-                lastSessionName ?: "PocketQuadStudio"
-            ).apply { mkdirs() }
-            finalFile = File(fallbackDir, fileName)
-            try {
-                finalFile.writeText(sb.toString())
-                log(null, "REJI-XML", "Secili klasor yazilamadi (${e.message}), XML harici uygulama klasorune kaydedildi: ${finalFile.absolutePath}")
-            } catch (e2: Throwable) {
-                return JSONObject().apply {
-                    put("ok", false)
-                    put("error", e2.message ?: "XML write failed")
-                }
+        val saved = com.pocketquad.studio.video.RtmpIngestManager.writePublicXml(
+            context = context,
+            dir = dir,
+            fileName = fileName,
+            xmlContent = sb.toString(),
+            fallbackSubdir = lastSessionName ?: "RejiXML"
+        )
+        if (saved == null) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "XML yazilamadi")
             }
         }
+        log(null, "REJI-XML", "XML kaydedildi -> ${saved.absolutePath}")
         return JSONObject().apply {
             put("ok", true)
-            put("filePath", finalFile.absolutePath)
+            put("filePath", saved.absolutePath)
             put("fileName", fileName)
         }
     }

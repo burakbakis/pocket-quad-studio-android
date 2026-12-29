@@ -414,6 +414,10 @@
     return spec;
   }
 
+  function camDisplayName(id) {
+    return Number(id) === 3 ? 'SEYİRCİ' : `KAMERA ${id}`;
+  }
+
   function renderDevicesList() {
     const rows = [];
     const onlineCams = state?.cameras?.filter((c) => c.online) || [];
@@ -450,7 +454,7 @@
 
       const devJson = JSON.stringify({ id: d.id || d.mac, name: d.name, model: d.model, mac: d.mac, rssi: d.rssi }).replace(/'/g, '&#39;');
       const slotNum = [1, 2, 3, 4].includes(Number(assignedSlot)) ? Number(assignedSlot) : null;
-      const devTitle = slotNum ? `KAMERA ${slotNum}` : 'ATANMAMIŞ KAMERA';
+      const devTitle = slotNum ? camDisplayName(slotNum) : 'ATANMAMIŞ KAMERA';
       const kChecksHtml = [1, 2, 3, 4].map((k) => {
         const isChecked = Number(assignedSlot) === k;
         return `<label class="k-check ${isChecked ? 'checked' : ''}"><input type="checkbox" data-kslot="${k}" data-mac="${macKey}" data-dev='${devJson}' ${isChecked ? 'checked' : ''} ${seqConnectRunning ? 'disabled' : ''}/><span>K${k}</span></label>`;
@@ -484,7 +488,7 @@
       rows.push(`
         <div class="dev-row connected">
           <div class="dev-info">
-            <span class="dev-name">KAMERA ${cam.id}</span>
+            <span class="dev-name">${camDisplayName(cam.id)}</span>
             <span class="dev-meta">${cam.driver === 'simulator' ? 'Demo Modu' : `${cam.streaming ? 'Canlı RTMP' : 'Beklemede'} • IP: ${cam.ip || '—'} • Bat: ${cam.battery ?? '—'}%`}</span>
           </div>
           <div class="dev-actions">
@@ -546,7 +550,7 @@
 
     if (cam) {
       els.pvCamBattBadge.textContent = cam.online ? `🔋 ${cam.battery ?? '—'}%` : '🔋 —';
-      els.pvCamLabel.textContent = `KAMERA ${cam.id} - ${cam.online ? (cam.streaming ? 'Canlı RTMP' : 'Çevrimiçi') : 'Çevrimdışı'}`;
+      els.pvCamLabel.textContent = `${camDisplayName(cam.id)} - ${cam.online ? (cam.streaming ? 'Canlı RTMP' : 'Çevrimiçi') : 'Çevrimdışı'}`;
       els.pvSdRecTag.classList.toggle('hidden', !(cam.online && cam.recording));
       els.pvIsoRecTag.classList.toggle('hidden', !(cam.online && cam.pcRecording));
       const vu = camVuMap[cam.id] || { level: cam.audioLevel || 0, db: cam.audioDb || -60 };
@@ -716,7 +720,7 @@
         ctx.fillStyle = '#64748b';
         ctx.font = '700 12px Segoe UI, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(`KAMERA ${camId} ÇEVRİMDIŞI`, vw / 2, vh / 2 - 8);
+        ctx.fillText(`${camDisplayName(camId)} ÇEVRİMDIŞI`, vw / 2, vh / 2 - 8);
         ctx.font = '600 11px Segoe UI, sans-serif';
         ctx.fillText('BLE Scan veya Demo açın', vw / 2, vh / 2 + 12);
       } else if (drawStreamCover(ctx, cam.id, vw, vh)) {
