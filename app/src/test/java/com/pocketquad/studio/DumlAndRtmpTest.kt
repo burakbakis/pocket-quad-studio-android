@@ -155,6 +155,16 @@ class DumlAndRtmpTest {
 
         val audioMono = SetupCodec.buildAudioChannelPayload("mono")
         assertEquals(0x01, audioMono[6].toInt() and 0xFF)
+
+        // SD resolution 3-tier mapping (1080p, 2.7K, 4K) at 25 fps
+        val f1080 = SetupCodec.buildVideoFormatPayload("1080p_16_9", 25)
+        assertEquals(0x0A, f1080[0].toInt() and 0xFF)
+        val f27k = SetupCodec.buildVideoFormatPayload("2.7k_16_9", 25)
+        assertEquals(0x2D, f27k[0].toInt() and 0xFF)
+        val f4k = SetupCodec.buildVideoFormatPayload("4k_16_9", 25)
+        assertEquals(0x10, f4k[0].toInt() and 0xFF)
+        val f27kVert = SetupCodec.buildVideoFormatPayload("2.7k_9_16", 25)
+        assertEquals(0x43, f27kVert[0].toInt() and 0xFF)
     }
 
     @Test

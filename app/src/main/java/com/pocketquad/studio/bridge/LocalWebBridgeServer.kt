@@ -43,6 +43,8 @@ class LocalWebBridgeServer(
     private val main = Handler(Looper.getMainLooper())
     private val pool: ExecutorService = Executors.newCachedThreadPool()
     private val wsPool: ExecutorService = Executors.newSingleThreadExecutor()
+    private val reconnectExec: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile private var lastProvisionPassword: String = ""
     private var serverSock: ServerSocket? = null
     @Volatile private var stopped = false
 
@@ -99,6 +101,91 @@ class LocalWebBridgeServer(
             }
             broadcastWsText(obj.toString())
         }
+        studio.onNeedCameraReconnect = { cam ->
+            val macVal = cam.mac
+            if (macVal.isNullOrBlank() || cam.manualDisconnect) {
+                cam.reconnecting = false
+                studio.onStateChanged?.invoke()
+            } else {
+                reconnectExec.execute {
+                    try {
+                        if (!cam.online || cam.manualDisconnect || cam.streaming || stopped) {
+                            return@execute
+                        }
+                        val targetSsid = studio.ssid.ifBlank { currentWifiSsid() }.trim()
+                        val targetPass = lastProvisionPassword.ifBlank {
+                            if (targetSsid.contains("bakis", ignoreCase = true)) "99cccccccc" else ""
+                        }
+                        if (targetSsid.isBlank() || targetPass.isBlank() || ensureBlePermOrWarn() != null) {
+                            return@execute
+                        }
+                        studio.refreshHostIp(force = true)
+                        if (!com.pocketquad.studio.protocol.NetworkInterfaceHelper.isValidIpv4(studio.hostIp)) {
+                            return@execute
+                        }
+                        studio.log(cam.id, "AUTO-RECONNECT", "K${cam.id} (${cam.name}) baglantisi koptu — SD kayit korunarak yeniden baglaniliyor...")
+                        val rtmpUrl = studio.rtmp.rtmpUrl(studio.hostIp, cam.id)
+                        val disc = DiscoveredBleCamera(macVal, cam.deviceName ?: cam.name, cam.model, cam.rssi ?: -65)
+                        val latch = CountDownLatch(1)
+                        var okFlag = false
+                        main.post {
+                            try {
+                                studio.rtmp.ensureListener(cam.id)
+                                studio.ble.provisionWifi(
+                                    device = disc,
+                                    ssid = targetSsid,
+                                    password = targetPass,
+                                    rtmpUrl = rtmpUrl,
+                                    resolution = studio.streamResolution,
+                                    bitrateKbps = studio.streamBitrateKbps,
+                                    fps = studio.syncedFps,
+                                    pin = "5160"
+                                ) { res ->
+                                    okFlag = res.ok
+                                    latch.countDown()
+                                }
+                            } catch (_: Throwable) {
+                                latch.countDown()
+                            }
+                        }
+                        latch.await(45000, TimeUnit.MILLISECONDS)
+                        if (okFlag && cam.online && !cam.manualDisconnect) {
+                            var resolvedIp: String? = null
+                            for (attempt in 0 until 4) {
+                                resolvedIp = studio.lookupIpByMac(macVal)
+                                if (!resolvedIp.isNullOrBlank()) break
+                                if (attempt == 2) {
+                                    val excludedIps = studio.cameras.filter { it.id != cam.id && !it.ip.isNullOrBlank() }
+                                        .mapNotNull { it.ip }.toSet()
+                                    resolvedIp = studio.probePocket3IpOnSubnet(studio.hostIp, excludedIps)
+                                    if (!resolvedIp.isNullOrBlank()) break
+                                }
+                                Thread.sleep(700)
+                            }
+                            resolvedIp = resolvedIp ?: cam.ip
+                            if (!resolvedIp.isNullOrBlank()) {
+                                val connLatch = CountDownLatch(1)
+                                main.post {
+                                    try {
+                                        if (cam.online && !cam.manualDisconnect) {
+                                            studio.connectRealCamera(cam.id, cam.deviceName ?: cam.name, cam.model, resolvedIp)
+                                        }
+                                    } finally {
+                                        connLatch.countDown()
+                                    }
+                                }
+                                connLatch.await(1500, TimeUnit.MILLISECONDS)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        studio.log(cam.id, "AUTO-RECONNECT", "K${cam.id} yeniden baglanma uyarisi: ${t.message}")
+                    } finally {
+                        cam.reconnecting = false
+                        studio.onStateChanged?.invoke()
+                    }
+                }
+            }
+        }
 
         Thread({
             try {
@@ -126,6 +213,7 @@ class LocalWebBridgeServer(
         serverSock = null
         pool.shutdownNow()
         wsPool.shutdownNow()
+        reconnectExec.shutdownNow()
     }
 
     private fun scheduleStateBroadcast() {
@@ -334,6 +422,7 @@ class LocalWebBridgeServer(
                 val slotId = body.optInt("slotId", 1).coerceIn(1, 4)
                 val ssidVal = body.optString("ssid", studio.ssid).trim()
                 val passVal = body.optString("password", "")
+                if (passVal.isNotEmpty()) lastProvisionPassword = passVal
                 val pinVal = body.optString("pin", "5160")
                 val manualIp = body.optString("manualIp", "").trim()
                 CrashReporter.crumb("HTTP /api/ble/provision slot=$slotId manual=$manualIp tier=${studio.qualityTier}")
@@ -849,7 +938,8 @@ class LocalWebBridgeServer(
             )
             "studio.formatAndQuality" -> studio.setFormatAndQuality(
                 screenFormatArg = msg.optString("screenFormat", "").ifBlank { null },
-                qualityTierArg = msg.optString("qualityTier", "").ifBlank { null }
+                qualityTierArg = msg.optString("qualityTier", "").ifBlank { null },
+                sdResolutionArg = msg.optString("sdResolution", "").ifBlank { null }
             )
             "studio.powerSave" -> studio.setCameraPowerSave(msg.optBoolean("enabled", !studio.cameraPowerSave))
             "studio.dumlToggle" -> {

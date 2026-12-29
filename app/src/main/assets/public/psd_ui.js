@@ -192,6 +192,7 @@
     browseDirBtn: document.getElementById('browseDirBtn'),
     openDirBtn: document.getElementById('openDirBtn'),
     fpsBtnGroup: document.getElementById('fpsBtnGroup'),
+    sdResBtnGroup: document.getElementById('sdResBtnGroup'),
     qualityBtnGroup: document.getElementById('qualityBtnGroup'),
     isoRecBtn: document.getElementById('isoRecBtn'),
     isoRecSub: document.getElementById('isoRecSub'),
@@ -432,7 +433,13 @@
       const isSeen = Boolean(boundCam || d.seenInScan);
       const seqInfo = macKey ? seqStatusByMac[macKey] : null;
       const liveStatus = boundCam
-        ? (boundCam.streaming ? `✓ K${boundCam.id} Canlı RTMP` : boundCam.ip ? `✓ K${boundCam.id} Wi-Fi: ${boundCam.ip}` : `K${boundCam.id} IP Bekleniyor`)
+        ? (boundCam.reconnecting
+            ? `🔄 K${boundCam.id} Yeniden Bağlanıyor...`
+            : boundCam.streaming
+              ? `✓ K${boundCam.id} Canlı RTMP`
+              : boundCam.ip
+                ? `✓ K${boundCam.id} Wi-Fi: ${boundCam.ip}`
+                : `K${boundCam.id} IP Bekleniyor`)
         : (isSeen ? '✓ BLE Hazır (Açık)' : 'Kapalı / Algılanmadı');
       const statusBadge = seqInfo ? seqInfo.text : liveStatus;
       const rowExtraCls = seqInfo?.state === 'connecting'
@@ -522,7 +529,8 @@
     const cam = state?.cameras?.find((c) => c.id === camId) || state?.cameras?.[0];
 
     const qSpec = formatQualitySpec(qTier, state?.streamBitrateKbps, state?.streamResolution);
-    const sdResLbl = fmt === '16:9' ? '4K' : '3K';
+    const sdRes = state?.sdResolution || '4k';
+    const sdResLbl = sdRes === '1080p' ? '1080p' : sdRes === '2.7k' ? '2.7K' : (fmt === '16:9' ? '4K' : '3K (9:16)');
     els.previewPanelTitle.textContent = fmt === '9:16' ? '9:16 DİKEY ÖNİZLEME' : '16:9 ÖNİZLEME';
     els.previewMetaBadge.textContent = `SD ${sdResLbl} • ISO ${qSpec.res} ${qSpec.mb} MB • ${fps} FPS`;
     els.kokPreviewFrame.classList.toggle('ratio-9-16', fmt === '9:16');
@@ -618,6 +626,11 @@
         btn.classList.toggle('active', Number(btn.dataset.fps) === Number(state.syncedFps));
       });
 
+      const curSdRes = state.sdResolution || '4k';
+      els.sdResBtnGroup?.querySelectorAll('.seg-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.sdres === curSdRes);
+      });
+
       const qTier = state.qualityTier || '1080p_8m';
       els.qualityBtnGroup.querySelectorAll('.seg-btn').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.quality === qTier);
@@ -634,8 +647,10 @@
 
       els.camRecBtn.classList.toggle('recording', Boolean(state.anyRecording));
       const recCams = (state.cameras || []).filter((c) => c.online && c.recording).length;
-      const sdLabel = fmt === '16:9' ? '4K 16:9' : '3K 9:16';
-      els.camRecSub.textContent = state.anyRecording ? `${recCams} Kamera ${sdLabel} Kayıtta` : `SD Kart (${sdLabel} Maks)`;
+      const sdTier = state.sdResolution || '4k';
+      const sdTag = sdTier === '1080p' ? '1080p' : sdTier === '2.7k' ? '2.7K' : (fmt === '16:9' ? '4K' : '3K');
+      const sdLabel = `${sdTag} ${fmt}`;
+      els.camRecSub.textContent = state.anyRecording ? `${recCams} Kamera ${sdLabel} Kayıtta` : `SD Kart (${sdLabel})`;
 
       if (els.powerSaveBtn) {
         const psOn = Boolean(state.cameraPowerSave);
@@ -1358,6 +1373,15 @@
     if (!btn) return;
     sendWs({ type: 'camera.syncFps', fps: Number(btn.dataset.fps) });
     toast(`Sync Kare Hızı: ${btn.dataset.fps} FPS`);
+  });
+
+  els.sdResBtnGroup?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.seg-btn');
+    if (!btn) return;
+    const sdRes = btn.dataset.sdres;
+    sendWs({ type: 'studio.formatAndQuality', sdResolution: sdRes });
+    const lbl = sdRes === '1080p' ? '1080p' : sdRes === '2.7k' ? '2.7K' : '4K';
+    toast(`SD Kart Çözünürlüğü: ${lbl} — Tüm kameralar ayarlandı`);
   });
 
   els.qualityBtnGroup.addEventListener('click', (ev) => {

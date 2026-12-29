@@ -63,6 +63,7 @@ class StudioConfigStore(private val context: Context) {
         syncedFps: Int,
         screenFormat: String,
         qualityTier: String,
+        sdResolution: String,
         dumlEnabled: Boolean,
         recordingsDir: String?,
         lastSessionName: String?
@@ -72,6 +73,7 @@ class StudioConfigStore(private val context: Context) {
             putInt("syncedFps", syncedFps)
             putString("screenFormat", screenFormat)
             putString("qualityTier", qualityTier)
+            putString("sdResolution", sdResolution)
             putBoolean("dumlEnabled", dumlEnabled)
             if (!recordingsDir.isNullOrBlank()) putString("recordingsDir", recordingsDir)
             if (!lastSessionName.isNullOrBlank()) putString("lastSessionName", lastSessionName)

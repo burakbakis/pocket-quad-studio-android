@@ -95,6 +95,12 @@ data class StudioCameraState(
     var audioDb: Double = -60.0,
     var audioMonitored: Boolean = false,
     var lastAudioAtMs: Long = 0L,
+    @Volatile var manualDisconnect: Boolean = false,
+    @Volatile var reconnecting: Boolean = false,
+    @Volatile var streamingLostAtMs: Long = 0L,
+    var lastUdpRetryAtMs: Long = 0L,
+    var lastFullReconnectAtMs: Long = 0L,
+    var lastRecHealAtMs: Long = 0L,
     val settings: CameraSettings = CameraSettings()
 )
 
@@ -108,9 +114,13 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     var ssid: String = configStore.loadString("ssid", "")
     var screenFormat: String = configStore.loadString("screenFormat", "16:9")
     var qualityTier: String = configStore.loadString("qualityTier", "1080p_8m")
+    var sdResolution: String = configStore.loadString("sdResolution", "4k").let {
+        if (it in listOf("1080p", "2.7k", "4k")) it else "4k"
+    }
     var streamBitrateKbps: Int = bitrateForTier(qualityTier)
     var streamResolution: String = resForTier(qualityTier)
     var dumlEnabled: Boolean = configStore.loadBoolean("dumlEnabled", true)
+    @Volatile var desiredSdRecording: Boolean = false
     var cameraPowerSave: Boolean = false
         private set
     var lockPattern: List<Int> = configStore.loadLockPattern()
@@ -177,6 +187,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     var onDumlEvent: ((DumlLogEntry) -> Unit)? = null
     var onToast: ((String) -> Unit)? = null
     var onCaptureBitmapRequest: ((Int) -> Bitmap?)? = null
+    var onNeedCameraReconnect: ((StudioCameraState) -> Unit)? = null
 
     val ble = DjiBleProvisioner(context)
     val rtmp = RtmpIngestManager(context, basePort = 1935)
@@ -262,6 +273,11 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
 
             // Auto-Reji speech-pause camera switcher
             if (stepAutoReji(0.05)) changed = true
+
+            // Watchdog (~3.5s): recover dropped UDP control or disconnected BLE cameras without stopping SD recording
+            if (simTick % 70 == 0) {
+                checkDeviceConnections()
+            }
 
             // 1 Hz simulation counters + demo VU
             if (simTick % 20 == 0) {
@@ -430,7 +446,16 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         onStateChanged?.invoke()
     }
 
-    fun maxSdResolutionKey(): String = if (screenFormat == "9:16") "3k_9_16" else "4k_16_9"
+    fun resolveSdResolutionKey(format: String = screenFormat, sdRes: String = sdResolution): String {
+        val tier = if (sdRes in listOf("1080p", "2.7k", "4k")) sdRes else "4k"
+        return when (tier) {
+            "1080p" -> if (format == "9:16") "1080p_9_16" else "1080p_16_9"
+            "2.7k" -> if (format == "9:16") "2.7k_9_16" else "2.7k_16_9"
+            else -> if (format == "9:16") "3k_9_16" else "4k_16_9"
+        }
+    }
+
+    fun maxSdResolutionKey(): String = resolveSdResolutionKey(screenFormat, sdResolution)
 
     fun connectRealCamera(slotId: Int, name: String, model: String, manualIp: String?) {
         CrashReporter.crumb("connectRealCamera(slot=$slotId, ip=$manualIp)")
@@ -438,6 +463,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         rtmp.ensureListener(slotId)
         val c = camera(slotId) ?: return
         manualResolutionOverride.remove(slotId)
+        c.manualDisconnect = false
+        c.reconnecting = false
+        c.streamingLostAtMs = 0L
+        c.lastFullReconnectAtMs = System.currentTimeMillis()
         c.online = true
         c.isRealHardware = true
         c.deviceName = name
@@ -446,8 +475,10 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         c.rtmpUrl = rtmp.rtmpUrl(hostIp, slotId)
         c.targetFps = syncedFps
         c.liveFps = syncedFps
-        c.settings.shootingMode = "video"
-        c.settings.resolutionKey = maxSdResolutionKey()
+        if (!c.recording) {
+            c.settings.shootingMode = "video"
+            c.settings.resolutionKey = maxSdResolutionKey()
+        }
         c.settings.fps = syncedFps
         val cleanIp = manualIp?.trim()
         if (!cleanIp.isNullOrEmpty()) c.ip = cleanIp
@@ -464,6 +495,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         rtmp.stopLocalRecording(slotId, null)
         rtmp.setAudioMonitored(slotId, false)
         val c = camera(slotId) ?: return
+        c.manualDisconnect = true
+        c.reconnecting = false
+        c.streamingLostAtMs = 0L
         c.online = false
         c.isRealHardware = false
         c.streaming = false
@@ -474,6 +508,31 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         c.ip = null
         if (soloCameraId == slotId) soloCameraId = null
         onStateChanged?.invoke()
+    }
+
+    private fun checkDeviceConnections() {
+        val now = System.currentTimeMillis()
+        for (c in cameras) {
+            if (!c.online || !c.isRealHardware || c.manualDisconnect) continue
+            val sess = udpSessions[c.id]
+            if (!c.ip.isNullOrBlank() && (sess == null || sess.closed)) {
+                if (now - c.lastUdpRetryAtMs >= 3500L) {
+                    c.lastUdpRetryAtMs = now
+                    log(c.id, "UDP:WATCHDOG", "${c.name} UDP kontrolu koptu — otomatik yeniden baglaniliyor (${c.ip})")
+                    ensureUdpSession(c.id, c.ip!!)
+                }
+            }
+            val streamLostLong = !c.streaming && c.streamingLostAtMs > 0L && (now - c.streamingLostAtMs >= 8500L)
+            val udpDownLong = sess == null || !sess.ready
+            if ((streamLostLong || (!c.streaming && udpDownLong)) && !c.mac.isNullOrBlank() && !c.reconnecting && onNeedCameraReconnect != null) {
+                if (now - c.lastFullReconnectAtMs >= 18000L) {
+                    c.lastFullReconnectAtMs = now
+                    c.reconnecting = true
+                    onStateChanged?.invoke()
+                    onNeedCameraReconnect?.invoke(c)
+                }
+            }
+        }
     }
 
     private fun ensureUdpSession(slotId: Int, ip: String) {
@@ -503,6 +562,14 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             camera(slotId)?.let {
                 it.recording = rec
                 if (elapsed != null) it.recSeconds = elapsed
+                if (desiredSdRecording && !rec && !it.manualDisconnect) {
+                    val now = System.currentTimeMillis()
+                    if (now - it.lastRecHealAtMs >= 2200L) {
+                        it.lastRecHealAtMs = now
+                        log(slotId, "SYNC-REC", "K$slotId kayit kapali gorundu — yeniden baslatiliyor")
+                        sess.setRecording(true)
+                    }
+                }
             }
             onStateChanged?.invoke()
         }
@@ -531,14 +598,27 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         sess.onReady = {
             val targetRes = maxSdResolutionKey()
             camera(slotId)?.let { c ->
+                c.reconnecting = false
                 c.settings.shootingMode = "video"
-                if (!manualResolutionOverride.contains(slotId)) {
+                if (!manualResolutionOverride.contains(slotId) && !c.recording) {
                     c.settings.resolutionKey = targetRes
                 }
                 c.settings.fps = syncedFps
-                sess.setShootingMode(c.settings.shootingMode)
-                sess.setVideoFormat(c.settings.resolutionKey, syncedFps)
-                log(slotId, "4K-INIT", "Cam $slotId -> ${c.settings.resolutionKey} @ ${syncedFps}p")
+                if (!c.recording) {
+                    sess.setShootingMode(c.settings.shootingMode)
+                    sess.setVideoFormat(c.settings.resolutionKey, syncedFps)
+                    log(slotId, "SD-INIT", "Cam $slotId -> ${c.settings.resolutionKey} @ ${syncedFps}p")
+                }
+                if (desiredSdRecording && !c.recording && !c.manualDisconnect) {
+                    main.postDelayed({
+                        if (c.online && !c.recording && desiredSdRecording && !sess.closed) {
+                            log(slotId, "SYNC-REC", "Cam $slotId UDP hazir oldu — eszamanli kayda aliniyor")
+                            sess.setRecording(true)
+                            c.recording = true
+                            onStateChanged?.invoke()
+                        }
+                    }, 650L)
+                }
             }
             onStateChanged?.invoke()
         }
@@ -765,7 +845,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 c.recording = true
                 c.recSeconds = 0
                 onStateChanged?.invoke()
-                main.postDelayed({ sess.setRecording(true) }, 800L)
+                main.postDelayed({ sess.setRecording(true) }, 1050L)
                 return
             }
         }
@@ -814,6 +894,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             onStateChanged?.invoke()
             return
         }
+        desiredSdRecording = start
         if (start) {
             val targetRes = maxSdResolutionKey()
             val expectedCode = SetupCodec.RESOLUTIONS.firstOrNull { it.id == targetRes }?.code ?: 0x10
@@ -834,9 +915,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             }
             val ids = targets.map { it.id }
             if (needWaitFor4k) {
-                log(null, "4K-SYNC", "Kameralar 4K ($targetRes) moduna aliniyor, senkron kayit basliyor...")
+                log(null, "SD-SYNC", "Kameralar ${sdResolution.uppercase()} ($targetRes) moduna aliniyor, senkron kayit basliyor...")
                 onStateChanged?.invoke()
-                main.postDelayed({ fireRecordSync(ids, true) }, 850L)
+                main.postDelayed({ fireRecordSync(ids, true) }, 1050L)
             } else {
                 fireRecordSync(ids, true)
             }
@@ -847,6 +928,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun lockStopAll() {
+        desiredSdRecording = false
         val recIds = cameras.filter { it.online && it.recording }.map { it.id }
         if (recIds.isNotEmpty()) {
             fireRecordSync(recIds, false)
@@ -1183,6 +1265,12 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             c.isRealHardware = true
             ensureUdpSession(slotId, peerIp)
         }
+        if (active) {
+            c.streamingLostAtMs = 0L
+            c.reconnecting = false
+        } else if (c.streaming || c.streamingLostAtMs == 0L) {
+            c.streamingLostAtMs = System.currentTimeMillis()
+        }
         c.streaming = active
         if (active && !c.online) c.online = true
         if (width > 0 && height > 0) {
@@ -1244,10 +1332,13 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         onStateChanged?.invoke()
     }
 
-    fun setFormatAndQuality(screenFormatArg: String? = null, qualityTierArg: String? = null) {
-        CrashReporter.crumb("formatAndQuality(fmt=$screenFormatArg, q=$qualityTierArg)")
+    fun setFormatAndQuality(screenFormatArg: String? = null, qualityTierArg: String? = null, sdResolutionArg: String? = null) {
+        CrashReporter.crumb("formatAndQuality(fmt=$screenFormatArg, q=$qualityTierArg, sd=$sdResolutionArg)")
         if (screenFormatArg == "9:16" || screenFormatArg == "16:9") {
             screenFormat = screenFormatArg
+        }
+        if (sdResolutionArg in listOf("1080p", "2.7k", "4k")) {
+            sdResolution = sdResolutionArg!!
         }
         if (!qualityTierArg.isNullOrBlank()) {
             qualityTier = qualityTierArg
@@ -1257,13 +1348,22 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         val resKey = maxSdResolutionKey()
         for (c in cameras) {
             manualResolutionOverride.remove(c.id)
-            c.settings.resolutionKey = resKey
-            if (c.online && c.isRealHardware) {
-                udpSessions[c.id]?.setVideoFormat(resKey, syncedFps)
+            if (!c.recording) {
+                c.settings.shootingMode = "video"
+                c.settings.resolutionKey = resKey
+                if (c.online && c.isRealHardware) {
+                    udpSessions[c.id]?.setShootingMode("video")
+                    udpSessions[c.id]?.setVideoFormat(resKey, syncedFps)
+                }
             }
         }
         saveStudioPrefs()
-        log(null, "STUDIO", "Format/Kalite -> $screenFormat • ISO $streamResolution ${streamBitrateKbps / 1000} MB")
+        val sdLabel = when (sdResolution) {
+            "1080p" -> "1080p"
+            "2.7k" -> "2.7K"
+            else -> if (screenFormat == "16:9") "4K" else "3K"
+        }
+        log(null, "STUDIO", "Format/Kalite -> $screenFormat • SD:$sdLabel ($resKey) • ISO $streamResolution ${streamBitrateKbps / 1000} MB")
         onStateChanged?.invoke()
     }
 
@@ -1525,10 +1625,11 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     }
 
     fun saveStudioPrefs() {
-        configStore.saveStudioPrefs(ssid, syncedFps, screenFormat, qualityTier, dumlEnabled, rtmp.recordingsDir.absolutePath, lastSessionName)
+        configStore.saveStudioPrefs(ssid, syncedFps, screenFormat, qualityTier, sdResolution, dumlEnabled, rtmp.recordingsDir.absolutePath, lastSessionName)
     }
 
     fun resetSystem() {
+        desiredSdRecording = false
         manualResolutionOverride.clear()
         lastEnforce4kMs.clear()
         for (c in cameras) {
@@ -1609,6 +1710,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         root.put("syncAllControl", syncAllControl)
         root.put("syncedFps", syncedFps)
         root.put("screenFormat", screenFormat)
+        root.put("sdResolution", sdResolution)
         root.put("qualityTier", qualityTier)
         root.put("streamBitrateKbps", streamBitrateKbps)
         root.put("streamResolution", streamResolution)
@@ -1641,6 +1743,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             co.put("driver", if (c.isRealHardware) "dji_wifi" else "simulator")
             co.put("online", c.online)
             co.put("streaming", c.streaming)
+            co.put("reconnecting", c.reconnecting)
             co.put("mac", c.mac ?: JSONObject.NULL)
             co.put("rssi", c.rssi ?: JSONObject.NULL)
             co.put("ip", c.ip ?: JSONObject.NULL)

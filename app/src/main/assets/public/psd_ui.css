@@ -778,6 +778,10 @@ html, body {
   gap: 0.45cqh;
 }
 
+.sd-res-lbl {
+  margin-top: 0.25cqh;
+}
+
 .sub-label {
   font-size: clamp(8px, 0.64cqw, 11px);
   font-weight: 700;

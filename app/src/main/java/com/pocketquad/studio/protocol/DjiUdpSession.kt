@@ -374,7 +374,7 @@ class DjiUdpSession(
             sendDuml(0x02, 0x02, byteArrayOf(if (start) 0x01 else 0x00), 0x01, 0, 2, if (start) "Camera REC START" else "Camera REC STOP")
         }
         recRetryFuture = ioExec.scheduleAtFixedRate({
-            if (closed || pendingRecAcked || pendingRecTarget != start || recAttempts >= 4) {
+            if (closed || pendingRecAcked || pendingRecTarget != start || recAttempts >= 12) {
                 recRetryFuture?.cancel(false)
                 recRetryFuture = null
                 return@scheduleAtFixedRate
@@ -388,7 +388,7 @@ class DjiUdpSession(
                     if (start) "Camera REC START retry#$recAttempts" else "Camera REC STOP retry#$recAttempts"
                 )
             }
-        }, 160, 160, TimeUnit.MILLISECONDS)
+        }, 250, 250, TimeUnit.MILLISECONDS)
     }
 
     fun setFrameRate(fps: Int) {
