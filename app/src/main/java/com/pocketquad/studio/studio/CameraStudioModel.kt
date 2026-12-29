@@ -101,6 +101,8 @@ data class StudioCameraState(
     var lastUdpRetryAtMs: Long = 0L,
     var lastFullReconnectAtMs: Long = 0L,
     var lastRecHealAtMs: Long = 0L,
+    var recCommandSentAtMs: Long = 0L,
+    var lastStreamPauseLogMs: Long = 0L,
     val settings: CameraSettings = CameraSettings()
 )
 
@@ -515,21 +517,34 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         for (c in cameras) {
             if (!c.online || !c.isRealHardware || c.manualDisconnect) continue
             val sess = udpSessions[c.id]
+            // Non-destructive UDP/9004 recovery never stops active SD recording
             if (!c.ip.isNullOrBlank() && (sess == null || sess.closed)) {
                 if (now - c.lastUdpRetryAtMs >= 3500L) {
                     c.lastUdpRetryAtMs = now
-                    log(c.id, "UDP:WATCHDOG", "${c.name} UDP kontrolu koptu — otomatik yeniden baglaniliyor (${c.ip})")
+                    log(c.id, "UDP:WATCHDOG", "${c.name} UDP kontrolu koptu — SD kayit korunarak yeniden baglaniliyor (${c.ip})")
                     ensureUdpSession(c.id, c.ip!!)
                 }
             }
             val streamLostLong = !c.streaming && c.streamingLostAtMs > 0L && (now - c.streamingLostAtMs >= 8500L)
             val udpDownLong = sess == null || !sess.ready
-            if ((streamLostLong || (!c.streaming && udpDownLong)) && !c.mac.isNullOrBlank() && !c.reconnecting && onNeedCameraReconnect != null) {
-                if (now - c.lastFullReconnectAtMs >= 18000L) {
-                    c.lastFullReconnectAtMs = now
-                    c.reconnecting = true
-                    onStateChanged?.invoke()
-                    onNeedCameraReconnect?.invoke(c)
+            if (streamLostLong || (!c.streaming && udpDownLong)) {
+                // CRITICAL: Never send BLE PrepareStage1 / ConnectToWiFi / ConfigureStreaming while SD card
+                // recording is active — Pocket 3 stops/splits its SD recording when livestream provisioning runs!
+                if (desiredSdRecording || c.recording) {
+                    c.reconnecting = false
+                    if (now - c.lastStreamPauseLogMs >= 45000L) {
+                        c.lastStreamPauseLogMs = now
+                        log(c.id, "SD-PROTECT", "K${c.id} canli akis koptu — SD kaydi kesmemek icin BLE sifirlama devre disi")
+                    }
+                    continue
+                }
+                if (!c.mac.isNullOrBlank() && !c.reconnecting && onNeedCameraReconnect != null) {
+                    if (now - c.lastFullReconnectAtMs >= 18000L) {
+                        c.lastFullReconnectAtMs = now
+                        c.reconnecting = true
+                        onStateChanged?.invoke()
+                        onNeedCameraReconnect?.invoke(c)
+                    }
                 }
             }
         }
@@ -564,8 +579,9 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 if (elapsed != null) it.recSeconds = elapsed
                 if (desiredSdRecording && !rec && !it.manualDisconnect) {
                     val now = System.currentTimeMillis()
-                    if (now - it.lastRecHealAtMs >= 2200L) {
+                    if (now - it.recCommandSentAtMs >= 3000L && now - it.lastRecHealAtMs >= 3000L) {
                         it.lastRecHealAtMs = now
+                        it.recCommandSentAtMs = now
                         log(slotId, "SYNC-REC", "K$slotId kayit kapali gorundu — yeniden baslatiliyor")
                         sess.setRecording(true)
                     }
@@ -599,25 +615,30 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             val targetRes = maxSdResolutionKey()
             camera(slotId)?.let { c ->
                 c.reconnecting = false
-                c.settings.shootingMode = "video"
-                if (!manualResolutionOverride.contains(slotId) && !c.recording) {
-                    c.settings.resolutionKey = targetRes
-                }
-                c.settings.fps = syncedFps
-                if (!c.recording) {
+                // Do not send setShootingMode / setVideoFormat while desiredSdRecording or active recording:
+                // sending 02/E1 or 02/18 interrupts/splits active Pocket 3 SD recording.
+                if (!desiredSdRecording && !c.recording) {
+                    c.settings.shootingMode = "video"
+                    if (!manualResolutionOverride.contains(slotId)) {
+                        c.settings.resolutionKey = targetRes
+                    }
+                    c.settings.fps = syncedFps
                     sess.setShootingMode(c.settings.shootingMode)
                     sess.setVideoFormat(c.settings.resolutionKey, syncedFps)
                     log(slotId, "SD-INIT", "Cam $slotId -> ${c.settings.resolutionKey} @ ${syncedFps}p")
                 }
-                if (desiredSdRecording && !c.recording && !c.manualDisconnect) {
+                if (desiredSdRecording && !c.manualDisconnect) {
                     main.postDelayed({
-                        if (c.online && !c.recording && desiredSdRecording && !sess.closed) {
-                            log(slotId, "SYNC-REC", "Cam $slotId UDP hazir oldu — eszamanli kayda aliniyor")
+                        if (c.online && desiredSdRecording && !sess.closed && !c.manualDisconnect &&
+                            sess.lastReportedRecording == false && !c.recording
+                        ) {
+                            c.recCommandSentAtMs = System.currentTimeMillis()
+                            log(slotId, "SYNC-REC", "Cam $slotId UDP hazir (telemetri rec=kapali) — kayda aliniyor")
                             sess.setRecording(true)
                             c.recording = true
                             onStateChanged?.invoke()
                         }
-                    }, 650L)
+                    }, 1800L)
                 }
             }
             onStateChanged?.invoke()
@@ -625,7 +646,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         sess.onVideoParam = { resKey, fpsVal ->
             camera(slotId)?.let { c ->
                 val targetRes = maxSdResolutionKey()
-                if (!manualResolutionOverride.contains(slotId) && resKey != null && resKey != targetRes && !c.recording) {
+                if (!manualResolutionOverride.contains(slotId) && !desiredSdRecording && resKey != null && resKey != targetRes && !c.recording) {
                     val now = System.currentTimeMillis()
                     if (now - (lastEnforce4kMs[slotId] ?: 0L) >= 2000L) {
                         lastEnforce4kMs[slotId] = now
@@ -844,6 +865,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
                 sess.setVideoFormat(targetRes, syncedFps)
                 c.recording = true
                 c.recSeconds = 0
+                c.recCommandSentAtMs = System.currentTimeMillis()
                 onStateChanged?.invoke()
                 main.postDelayed({ sess.setRecording(true) }, 1050L)
                 return
@@ -851,6 +873,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         }
         c.recording = next
         if (next) c.recSeconds = 0
+        c.recCommandSentAtMs = System.currentTimeMillis()
         if (c.isRealHardware) udpSessions[c.id]?.setRecording(next)
         onStateChanged?.invoke()
     }
@@ -858,11 +881,13 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     private fun fireRecordSync(slotIds: List<Int>, start: Boolean) {
         if (slotIds.isEmpty()) return
         val realSessions = mutableListOf<DjiUdpSession>()
+        val nowMs = System.currentTimeMillis()
         for (id in slotIds) {
             val c = camera(id) ?: continue
             if (!c.online) continue
             c.recording = start
             if (start) c.recSeconds = 0
+            c.recCommandSentAtMs = nowMs
             if (c.isRealHardware) {
                 val sess = udpSessions[id]
                 if (sess != null) realSessions.add(sess)

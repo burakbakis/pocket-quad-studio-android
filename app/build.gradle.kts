@@ -11,8 +11,8 @@ android {
         applicationId = "com.pocketquad.studio"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "2.0.9"
+        versionCode = 13
+        versionName = "2.0.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

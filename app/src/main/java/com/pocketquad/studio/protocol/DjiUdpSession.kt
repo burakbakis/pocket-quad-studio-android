@@ -75,8 +75,13 @@ class DjiUdpSession(
 
     @Volatile private var lastHeartbeatReplyAtMs = 0L
     @Volatile private var lastAckTxAtMs = 0L
+    @Volatile private var lastAckAdvAtMs = 0L
+    @Volatile private var lastRetransmitAtMs = 0L
     private var lagHighSinceMs = 0L
     private val pendingOnReady = mutableListOf<() -> Unit>()
+    private val txCache = LinkedHashMap<Int, ByteArray>()
+    @Volatile var lastReportedRecording: Boolean? = null
+        private set
 
     @Volatile private var joyPan = 0.0
     @Volatile private var joyTilt = 0.0
@@ -571,13 +576,34 @@ class DjiUdpSession(
         val now = System.currentTimeMillis()
 
         val txLag = (((lastTxSeq - peerAckedTxSeq) and 0xFFFF) / 8)
-        if (txLag > 24) {
+        if (txLag in 3..96 && now - lastAckAdvAtMs > 250L && now - lastRetransmitAtMs > 180L) {
+            var resent = 0
+            synchronized(this) {
+                val ds = sock
+                val addr = destAddr
+                if (ds != null && addr != null && !closed) {
+                    val maxSlot = minOf(3, txLag)
+                    for (slot in 1..maxSlot) {
+                        val unackedSeq = (peerAckedTxSeq + slot * 8) and 0xFFFF
+                        val resendPkt = txCache[unackedSeq]
+                        if (resendPkt != null) {
+                            try {
+                                ds.send(DatagramPacket(resendPkt, resendPkt.size, addr, port))
+                                resent += 1
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            }
+            if (resent > 0) lastRetransmitAtMs = now
+        }
+        if (txLag > 36) {
             if (lagHighSinceMs == 0L) lagHighSinceMs = now
         } else {
             lagHighSinceMs = 0L
         }
         val hbSilent = if (lastHeartbeatReplyAtMs > 0L) (now - lastHeartbeatReplyAtMs) else 0L
-        if (hbSilent > 15000L || (lagHighSinceMs > 0L && now - lagHighSinceMs > 4500L)) {
+        if (hbSilent > 18000L || (lagHighSinceMs > 0L && now - lagHighSinceMs > 6500L)) {
             log("UDP/9004 kilitlendi (lag=$txLag, hb=${hbSilent}ms) — yenileniyor")
             close()
             main.post { onStale?.invoke() }
@@ -762,6 +788,11 @@ class DjiUdpSession(
             ds.send(DatagramPacket(pkt, pkt.size, addr, port))
         } catch (_: Throwable) {
         }
+        txCache[seqSent and 0xFFFF] = pkt
+        while (txCache.size > 128) {
+            val oldest = txCache.keys.firstOrNull() ?: break
+            txCache.remove(oldest)
+        }
         lastTxSeq = seqSent and 0xFFFF
         udpSeq = (udpSeq + 8) and 0xFFFF
         if (label != null) log(label, duml)
@@ -810,7 +841,20 @@ class DjiUdpSession(
             val ackTx = DumlCodec.readU16LE(data, 24)
             if (!seenType2 && s2 != 0) rxType2Seq = s2
             if (!seenType3 && s3 != 0) rxType3Seq = s3
-            if (ackTx != 0) peerAckedTxSeq = ackTx
+            if (ackTx != 0 && ackTx != peerAckedTxSeq) {
+                val diff = (ackTx - peerAckedTxSeq) and 0xFFFF
+                if (diff in 1 until 0x4000) {
+                    peerAckedTxSeq = ackTx
+                    lastAckAdvAtMs = System.currentTimeMillis()
+                    synchronized(this) {
+                        val it = txCache.keys.iterator()
+                        while (it.hasNext()) {
+                            val k = it.next()
+                            if (((ackTx - k) and 0xFFFF) < 0x4000) it.remove()
+                        }
+                    }
+                }
+            }
         }
         if (data.size > 20) {
             for (frame in DumlCodec.scanFrames(data, 20)) {
@@ -847,6 +891,7 @@ class DjiUdpSession(
         }
         if (f.cmdSet == 0x02 && f.cmdId == 0x80 && f.payload.isNotEmpty()) {
             val rec = (f.payload[0].toInt() and 0x80) != 0
+            lastReportedRecording = rec
             if (pendingRecTarget == rec) {
                 pendingRecAcked = true
                 recRetryFuture?.cancel(false)

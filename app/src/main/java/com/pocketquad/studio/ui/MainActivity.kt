@@ -2,12 +2,15 @@ package com.pocketquad.studio.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -39,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private var webView: WebView? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var unseenCrashReport: String? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     inner class AndroidDiagBridge {
         @JavascriptInterface
@@ -46,7 +51,7 @@ class MainActivity : AppCompatActivity() {
             uiHandler.post {
                 val txt = unseenCrashReport
                 unseenCrashReport = null
-                CrashReporter.showDialog(this@MainActivity, "Canli Log & Tani Raporu (v2.0.9)", txt)
+                CrashReporter.showDialog(this@MainActivity, "Canli Log & Tani Raporu (v2.0.10)", txt)
             }
         }
 
@@ -62,10 +67,11 @@ class MainActivity : AppCompatActivity() {
         CrashReporter.install(applicationContext)
         unseenCrashReport = CrashReporter.consumeUnseenCrash(applicationContext)
         CrashReporter.markSessionStart(applicationContext)
-        CrashReporter.crumb("MainActivity.onCreate (v2.0.9)")
+        CrashReporter.crumb("MainActivity.onCreate (v2.0.10)")
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        acquireNetworkLocks()
         applyFullscreenImmersive()
 
         studio = CameraStudioModel(applicationContext)
@@ -150,7 +156,7 @@ class MainActivity : AppCompatActivity() {
                           var btn = document.createElement('button');
                           btn.id = 'apkDiagPill';
                           btn.type = 'button';
-                          btn.textContent = ${if (hasCrash) "'v2.0.9 · ÇÖKME / LOG'" else "'v2.0.9 · CANLI LOG'"};
+                          btn.textContent = ${if (hasCrash) "'v2.0.10 · ÇÖKME / LOG'" else "'v2.0.10 · CANLI LOG'"};
                           btn.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:99999;padding:5px 10px;border-radius:999px;font:700 11px/1.2 monospace;cursor:pointer;border:1px solid ${if (hasCrash) "#ef4444" else "rgba(56,189,248,.55)"};background:${if (hasCrash) "rgba(185,28,28,.94)" else "rgba(11,17,28,.88)"};color:#f8fafc;box-shadow:0 2px 8px rgba(0,0,0,.45);';
                           btn.onclick = function(){ if (window.AndroidDiag) window.AndroidDiag.openReport(); };
                           document.body && document.body.appendChild(btn);
@@ -249,10 +255,49 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireNetworkLocks() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null && wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= 29) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "PocketQuadStudio:WifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketQuadStudio:WakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseNetworkLocks() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Throwable) {}
+        wifiLock = null
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        wakeLock = null
+    }
+
     override fun onDestroy() {
         if (isFinishing) {
             CrashReporter.markCleanExit(applicationContext)
         }
+        releaseNetworkLocks()
         if (this::webBridge.isInitialized) webBridge.stop()
         if (this::studio.isInitialized) studio.release()
         webView?.let { wv ->

@@ -297,6 +297,7 @@ class RtmpSlotServer(
     private var recFile: File? = null
     private var recStartMs = 0L
     private var recBasePtsUs = -1L
+    private var lastMuxPtsUs = -1L
     private var recBytes = 0L
     private var lastRecNotifyMs = 0L
 
@@ -322,7 +323,10 @@ class RtmpSlotServer(
                 emitLog("RTMP port $port dinlemede")
                 while (!stopped) {
                     val client = ss.accept()
-                    handleClient(client)
+                    Thread({ handleClient(client) }, "rtmp-client-$slotId").apply {
+                        isDaemon = true
+                        start()
+                    }
                 }
             } catch (e: Throwable) {
                 if (!stopped) emitLog("RTMP listener hata: ${e.message}")
@@ -400,6 +404,7 @@ class RtmpSlotServer(
                     recFile = out
                     recStartMs = System.currentTimeMillis()
                     recBasePtsUs = -1L
+                    lastMuxPtsUs = -1L
                     recBytes = 0L
                     lastRecNotifyMs = 0L
                     main.post { completion(out) }
@@ -429,10 +434,27 @@ class RtmpSlotServer(
         }, "mp4-stop-$slotId").start()
     }
 
+    private class CountingInputStream(private val inner: InputStream) : InputStream() {
+        @Volatile var count: Long = 0L
+        override fun read(): Int {
+            val b = inner.read()
+            if (b >= 0) count += 1L
+            return b
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = inner.read(b, off, len)
+            if (n > 0) count += n.toLong()
+            return n
+        }
+        override fun close() = inner.close()
+    }
+
     private fun handleClient(sock: Socket) {
-        try { activeClient?.close() } catch (_: Throwable) {}
+        val prev = activeClient
         activeClient = sock
+        try { prev?.close() } catch (_: Throwable) {}
         sock.tcpNoDelay = true
+        sock.soTimeout = 15000
         peerIp = sock.inetAddress?.hostAddress?.removePrefix("::ffff:")
         loggedFirstKeyFrame = false
         loggedFirstVideoOut = false
@@ -441,8 +463,11 @@ class RtmpSlotServer(
         CrashReporter.crumb("RTMP($slotId) TCP baglandi: ${peerIp ?: "?"}")
         emitLog("RTMP TCP baglandi: ${peerIp ?: "kamera"}")
 
+        var peerWinAckSize = 2500000L
+        var nextAckBytes = 1250000L
+
         try {
-            val inp = sock.getInputStream()
+            val inp = CountingInputStream(sock.getInputStream())
             val out = sock.getOutputStream()
 
             // C0 + C1
@@ -460,6 +485,17 @@ class RtmpSlotServer(
             val states = mutableMapOf<Int, ChunkState>()
 
             while (!stopped) {
+                if (inp.count >= nextAckBytes) {
+                    val seq32 = (inp.count and 0xFFFFFFFFL).toInt()
+                    val ackPayload = byteArrayOf(
+                        ((seq32 ushr 24) and 0xFF).toByte(),
+                        ((seq32 ushr 16) and 0xFF).toByte(),
+                        ((seq32 ushr 8) and 0xFF).toByte(),
+                        (seq32 and 0xFF).toByte()
+                    )
+                    sendChunk(2, 3, 0, ackPayload, out)
+                    nextAckBytes = inp.count + maxOf(262144L, peerWinAckSize / 2L)
+                }
                 val b0 = inp.read()
                 if (b0 < 0) break
                 val fmt = (b0 ushr 6) and 0x03
@@ -525,6 +561,18 @@ class RtmpSlotServer(
                             val sz = ((payload[0].toInt() and 0xFF) shl 24) or ((payload[1].toInt() and 0xFF) shl 16) or ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
                             if (sz in 1..65536) inChunkSize = sz
                         }
+                        4 -> if (payload.size >= 6) {
+                            val ev = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                            if (ev == 6) {
+                                // Respond to RTMP PingRequest (6) with PingResponse (7)
+                                val pong = byteArrayOf(0x00, 0x07, payload[2], payload[3], payload[4], payload[5])
+                                sendChunk(2, 4, 0, pong, out)
+                            }
+                        }
+                        5 -> if (payload.size >= 4) {
+                            val win = ((payload[0].toLong() and 0xFF) shl 24) or ((payload[1].toLong() and 0xFF) shl 16) or ((payload[2].toLong() and 0xFF) shl 8) or (payload[3].toLong() and 0xFF)
+                            if (win in 65536L..16000000L) peerWinAckSize = win
+                        }
                         17, 20 -> {
                             val cmdBytes = if (st.msgType == 17 && payload.isNotEmpty()) payload.copyOfRange(1, payload.size) else payload
                             handleCommand(cmdBytes, st.msgStreamId, out)
@@ -537,10 +585,13 @@ class RtmpSlotServer(
         } catch (_: Throwable) {
         } finally {
             try { sock.close() } catch (_: Throwable) {}
-            releaseAudioDecoder()
-            if (streamActive) {
-                streamActive = false
-                main.post { listenerProvider()?.onStreamState(slotId, false, peerIp, videoWidth, videoHeight) }
+            if (activeClient === sock) {
+                activeClient = null
+                releaseAudioDecoder()
+                if (streamActive) {
+                    streamActive = false
+                    main.post { listenerProvider()?.onStreamState(slotId, false, peerIp, videoWidth, videoHeight) }
+                }
             }
         }
     }
@@ -1290,8 +1341,14 @@ class RtmpSlotServer(
                 if (!isKey) return
                 muxStarted = true
                 recBasePtsUs = ptsUs
+                lastMuxPtsUs = -1L
             }
-            val relPts = maxOf(0L, ptsUs - recBasePtsUs)
+            var relPts = maxOf(0L, ptsUs - recBasePtsUs)
+            if (lastMuxPtsUs >= 0L && relPts <= lastMuxPtsUs) {
+                recBasePtsUs = ptsUs - (lastMuxPtsUs + 40000L)
+                relPts = lastMuxPtsUs + 40000L
+            }
+            lastMuxPtsUs = relPts
             val info = MediaCodec.BufferInfo().apply {
                 offset = 0
                 size = annexB.size
