@@ -299,6 +299,7 @@ class RtmpSlotServer(
     private var audioTrack: AudioTrack? = null
     private var audioSampleRate = 48000
     private var audioChannelCount = 2
+    private var lastAudioAsc: ByteArray? = null
     private var audioPeakHold = 0.0
     private var lastVuPostMs = 0L
 
@@ -733,7 +734,11 @@ class RtmpSlotServer(
         val ch = ((asc[1].toInt() ushr 3) and 0x0F).coerceIn(1, 2)
 
         synchronized(audioLock) {
+            if (audioCodec != null && lastAudioAsc != null && asc.contentEquals(lastAudioAsc!!)) {
+                return
+            }
             releaseAudioDecoderLocked()
+            lastAudioAsc = asc.copyOf()
             audioSampleRate = sr
             audioChannelCount = ch
             try {
@@ -796,6 +801,7 @@ class RtmpSlotServer(
         try { audioTrack?.stop() } catch (_: Throwable) {}
         try { audioTrack?.release() } catch (_: Throwable) {}
         audioTrack = null
+        lastAudioAsc = null
     }
 
     private fun decodeAudioFrame(aac: ByteArray, ptsUs: Long) {
@@ -903,6 +909,11 @@ class RtmpSlotServer(
 
         val dims = parseSpsDimensions(sps)
         synchronized(this) {
+            if (codec != null && spsAnnexB != null && ppsAnnexB != null &&
+                sps.contentEquals(spsAnnexB!!) && pps.contentEquals(ppsAnnexB!!)
+            ) {
+                return
+            }
             spsAnnexB = sps
             ppsAnnexB = pps
             if (dims != null) {

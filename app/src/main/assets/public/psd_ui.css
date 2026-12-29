@@ -807,6 +807,11 @@ html, body {
   flex-shrink: 0;
 }
 
+.dev-row-action-btn {
+  min-width: clamp(54px, 4.4cqw, 72px);
+  text-align: center;
+}
+
 .slot-assign-select {
   background: #101829;
   color: #e2e8f0;

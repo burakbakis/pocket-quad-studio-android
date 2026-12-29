@@ -458,6 +458,9 @@
 
       const liveRssi = isSeen && d.rssi != null ? ` • RSSI: ${d.rssi} dBm` : '';
       const liveBatt = isSeen && d.battery != null ? ` • Bat: ${d.battery}%` : '';
+      const rowActionBtnHtml = boundCam
+        ? `<button type="button" class="btn-inline dev-row-action-btn" data-disconnect-slot="${boundCam.id}" title="Slottan ayır" ${seqConnectRunning ? 'disabled' : ''}>AYIR</button>`
+        : `<button type="button" class="btn-inline-accent dev-row-action-btn" data-connect-mac="${macKey}" data-connect-slot="${slotNum || ''}" data-dev='${devJson}' title="Bu kamerayı doğrudan bağla" ${seqConnectRunning ? 'disabled' : ''}>${seqInfo?.state === 'connecting' ? 'BAĞLANIYOR' : 'BAĞLAN'}</button>`;
       rows.push(`
         <div class="dev-row ${rowExtraCls}">
           <div class="dev-info">
@@ -468,7 +471,7 @@
             <div class="k-checks" role="group" aria-label="Kamera Slot Seçimi">
               ${kChecksHtml}
             </div>
-            ${boundCam ? `<button type="button" class="btn-inline" data-disconnect-slot="${boundCam.id}" title="Slottan ayır" ${seqConnectRunning ? 'disabled' : ''}>AYIR</button>` : ''}
+            ${rowActionBtnHtml}
           </div>
         </div>
       `);
@@ -1008,6 +1011,27 @@
       toast(`Kamera ${slotId} bağlantısı kesildi`);
       return;
     }
+    const rowConnBtn = ev.target.closest('[data-connect-mac]');
+    if (rowConnBtn && !seqConnectRunning) {
+      const macKey = (rowConnBtn.dataset.connectMac || '').toUpperCase();
+      const dev = JSON.parse(rowConnBtn.dataset.dev || '{}');
+      let slotId = Number(rowConnBtn.dataset.connectSlot || 0);
+      if (![1, 2, 3, 4].includes(slotId)) {
+        const used = new Set((state?.cameras || []).filter((c) => c.online).map((c) => Number(c.id)));
+        slotId = [1, 2, 3, 4].find((k) => !used.has(k)) || Number(activeSlot) || 1;
+        try {
+          const r = await fetch('/api/ble/known-slot', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mac: macKey, slotId, device: dev }),
+          });
+          const out = await r.json();
+          if (out?.state) state = out.state;
+        } catch {}
+      }
+      await runSingleConnect(dev, slotId);
+      return;
+    }
     const btn = ev.target.closest('.dev-pair-btn');
     if (!btn || btn.disabled) return;
     if (btn.dataset.type === 'slider') {
@@ -1055,6 +1079,91 @@
     return { ready: Boolean(cam?.online && cam?.ip), cam };
   }
 
+  function validateWifiCredentials() {
+    const ssid = els.kokSsidInput.value.trim();
+    const password = els.kokPassInput.value;
+    if (!ssid || ssid === 'LocalWiFi') {
+      toast('Önce "AĞ SEÇ" ile kameranın bağlanacağı gerçek Wi-Fi ağını seçin');
+      els.wifiPickerBtn.click();
+      return null;
+    }
+    if (!password) {
+      toast('Lütfen WI-FI ŞİFRESİ alanına ağ şifresini girin');
+      els.kokPassInput.focus();
+      return null;
+    }
+    return { ssid, password };
+  }
+
+  async function provisionSingleCamera(dev, slotId, ssid, password, statusPrefix) {
+    const macKey = (dev.mac || '').toUpperCase();
+    activeSlot = slotId;
+
+    if (macKey) {
+      seqStatusByMac[macKey] = { state: 'connecting', text: `🔄 ${statusPrefix}K${slotId} BLE/Wi-Fi bağlanıyor...` };
+    }
+    els.bleStatusText.textContent = `${statusPrefix}Bağlanıyor: KAMERA ${slotId}...`;
+    renderDevicesList();
+
+    let ok = false;
+    try {
+      const res = await fetch('/api/ble/provision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slotId,
+          ssid,
+          password,
+          device: dev,
+        }),
+      });
+      const out = await res.json();
+      if (out?.state) state = out.state;
+
+      if (out.wifiWarning || !out.ok) {
+        const errMsg = out.wifiWarning || out.error || 'Bağlantı başarısız';
+        if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} başarısız: ${out.error || 'Wi-Fi hatası'}` };
+        toast(`KAMERA ${slotId} bağlanamadı: ${errMsg}`);
+      } else {
+        if (macKey) seqStatusByMac[macKey] = { state: 'connecting', text: `🔄 K${slotId} yayın/kontrol bekleniyor...` };
+        renderDevicesList();
+        const chk = await waitForSlotReady(slotId, 9500);
+        if (chk.ready) {
+          ok = true;
+          const infoTxt = chk.cam?.streaming ? 'Canlı RTMP' : `IP: ${chk.cam?.ip || out.ip}`;
+          if (macKey) seqStatusByMac[macKey] = { state: 'ok', text: `✓ K${slotId} bağlandı (${infoTxt})` };
+        } else {
+          if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} IP/RTMP doğrulanamadı` };
+        }
+      }
+    } catch (err) {
+      if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} hata: ${err.message}` };
+    }
+    renderDevicesList();
+    return ok;
+  }
+
+  async function runSingleConnect(dev, slotId) {
+    if (seqConnectRunning) return;
+    const creds = validateWifiCredentials();
+    if (!creds) return;
+
+    seqConnectRunning = true;
+    els.directConnectBtn.disabled = true;
+    els.directConnectBtn.textContent = 'BAĞLANIYOR...';
+    els.bleScanBtn.disabled = true;
+    try {
+      const ok = await provisionSingleCamera(dev, slotId, creds.ssid, creds.password, '');
+      els.bleStatusText.textContent = ok ? `KAMERA ${slotId} bağlandı` : `KAMERA ${slotId} bağlanamadı`;
+    } finally {
+      seqConnectRunning = false;
+      els.directConnectBtn.disabled = false;
+      els.directConnectBtn.textContent = 'BAĞLAN';
+      els.bleScanBtn.disabled = false;
+      render();
+    }
+  }
+
   async function runSequentialConnect() {
     if (seqConnectRunning) return;
     const queue = getMergedBleDevices()
@@ -1066,18 +1175,8 @@
       return;
     }
 
-    const ssid = els.kokSsidInput.value.trim();
-    const password = els.kokPassInput.value;
-    if (!ssid || ssid === 'LocalWiFi') {
-      toast('Önce "AĞ SEÇ" ile kameranın bağlanacağı gerçek Wi-Fi ağını seçin');
-      els.wifiPickerBtn.click();
-      return;
-    }
-    if (!password) {
-      toast('Lütfen WI-FI ŞİFRESİ alanına ağ şifresini girin');
-      els.kokPassInput.focus();
-      return;
-    }
+    const creds = validateWifiCredentials();
+    if (!creds) return;
 
     seqConnectRunning = true;
     els.directConnectBtn.disabled = true;
@@ -1095,50 +1194,10 @@
       for (let i = 0; i < queue.length; i += 1) {
         const dev = queue[i];
         const slotId = Number(dev.assignedSlot);
-        const macKey = (dev.mac || '').toUpperCase();
-        activeSlot = slotId;
-
-        if (macKey) {
-          seqStatusByMac[macKey] = { state: 'connecting', text: `🔄 Sıra ${i + 1}/${queue.length}: K${slotId} BLE/Wi-Fi bağlanıyor...` };
+        const prefix = `Sıra ${i + 1}/${queue.length}: `;
+        if (await provisionSingleCamera(dev, slotId, creds.ssid, creds.password, prefix)) {
+          okCount += 1;
         }
-        els.bleStatusText.textContent = `Sıralı Bağlantı (${i + 1}/${queue.length}): KAMERA ${slotId}...`;
-        renderDevicesList();
-
-        try {
-          const res = await fetch('/api/ble/provision', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              slotId,
-              ssid,
-              password,
-              device: dev,
-            }),
-          });
-          const out = await res.json();
-          if (out?.state) state = out.state;
-
-          if (out.wifiWarning || !out.ok) {
-            const errMsg = out.wifiWarning || out.error || 'Bağlantı başarısız';
-            if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} başarısız: ${out.error || 'Wi-Fi hatası'}` };
-            toast(`KAMERA ${slotId} bağlanamadı: ${errMsg}`);
-          } else {
-            if (macKey) seqStatusByMac[macKey] = { state: 'connecting', text: `🔄 K${slotId} yayın/kontrol bekleniyor...` };
-            renderDevicesList();
-            const chk = await waitForSlotReady(slotId, 9500);
-            if (chk.ready) {
-              okCount += 1;
-              const infoTxt = chk.cam?.streaming ? 'Canlı RTMP' : `IP: ${chk.cam?.ip || out.ip}`;
-              if (macKey) seqStatusByMac[macKey] = { state: 'ok', text: `✓ K${slotId} bağlandı (${infoTxt})` };
-            } else {
-              if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} IP/RTMP doğrulanamadı` };
-            }
-          }
-        } catch (err) {
-          if (macKey) seqStatusByMac[macKey] = { state: 'error', text: `⚠ K${slotId} hata: ${err.message}` };
-        }
-
-        renderDevicesList();
         if (i < queue.length - 1) {
           // Strict BLE radio cooldown before starting next camera
           await new Promise((r) => setTimeout(r, 1200));
