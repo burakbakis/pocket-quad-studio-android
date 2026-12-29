@@ -205,6 +205,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
     private val udpSessions = mutableMapOf<Int, DjiUdpSession>()
     private val manualResolutionOverride = mutableSetOf<Int>()
     private val lastEnforce4kMs = mutableMapOf<Int, Long>()
+    private val formatEnforcedSlots = mutableSetOf<Int>()
     private val main = Handler(Looper.getMainLooper())
     private var simTick = 0
     private var lastZoomTxMs = 0L
@@ -465,6 +466,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         rtmp.ensureListener(slotId)
         val c = camera(slotId) ?: return
         manualResolutionOverride.remove(slotId)
+        formatEnforcedSlots.remove(slotId)
         c.manualDisconnect = false
         c.reconnecting = false
         c.streamingLostAtMs = 0L
@@ -493,6 +495,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         CrashReporter.crumb("disconnectCamera($slotId)")
         manualResolutionOverride.remove(slotId)
         lastEnforce4kMs.remove(slotId)
+        formatEnforcedSlots.remove(slotId)
         udpSessions.remove(slotId)?.close()
         rtmp.stopLocalRecording(slotId, null)
         rtmp.setAudioMonitored(slotId, false)
@@ -646,14 +649,14 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         sess.onVideoParam = { resKey, fpsVal ->
             camera(slotId)?.let { c ->
                 val targetRes = maxSdResolutionKey()
-                if (!manualResolutionOverride.contains(slotId) && !desiredSdRecording && resKey != null && resKey != targetRes && !c.recording) {
-                    val now = System.currentTimeMillis()
-                    if (now - (lastEnforce4kMs[slotId] ?: 0L) >= 2000L) {
-                        lastEnforce4kMs[slotId] = now
-                        c.settings.resolutionKey = targetRes
-                        sess.setVideoFormat(targetRes, c.settings.fps)
-                        log(slotId, "4K-LOCK", "Cam $slotId ($resKey -> $targetRes)")
-                    }
+                if (!formatEnforcedSlots.contains(slotId) && !manualResolutionOverride.contains(slotId) &&
+                    !desiredSdRecording && resKey != null && resKey != targetRes && !c.recording
+                ) {
+                    formatEnforcedSlots.add(slotId)
+                    lastEnforce4kMs[slotId] = System.currentTimeMillis()
+                    c.settings.resolutionKey = targetRes
+                    sess.setVideoFormat(targetRes, c.settings.fps)
+                    log(slotId, "SD-LOCK", "Cam $slotId ($resKey -> $targetRes)")
                 } else {
                     if (resKey != null) c.settings.resolutionKey = resKey
                 }
@@ -854,13 +857,12 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         }
         if (next) {
             val targetRes = maxSdResolutionKey()
-            val expectedCode = SetupCodec.RESOLUTIONS.firstOrNull { it.id == targetRes }?.code ?: 0x10
             val sess = if (c.isRealHardware) udpSessions[c.id] else null
-            val needs4kSwitch = c.isRealHardware &&
-                (c.settings.resolutionKey != targetRes || (sess?.currentResCode() != null && sess.currentResCode() != expectedCode))
+            val needsFormatSwitch = c.isRealHardware &&
+                (c.settings.shootingMode != "video" || c.settings.resolutionKey != targetRes)
             c.settings.shootingMode = "video"
             c.settings.resolutionKey = targetRes
-            if (needs4kSwitch && sess != null) {
+            if (needsFormatSwitch && sess != null) {
                 sess.setShootingMode("video")
                 sess.setVideoFormat(targetRes, syncedFps)
                 c.recording = true
@@ -922,24 +924,22 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         desiredSdRecording = start
         if (start) {
             val targetRes = maxSdResolutionKey()
-            val expectedCode = SetupCodec.RESOLUTIONS.firstOrNull { it.id == targetRes }?.code ?: 0x10
-            var needWaitFor4k = false
+            var needWaitForFormat = false
             val targets = online.filter { !it.recording }
             if (targets.isEmpty()) return
             for (c in targets) {
                 val sess = if (c.isRealHardware) udpSessions[c.id] else null
-                val wrongRes = c.settings.resolutionKey != targetRes ||
-                    (sess?.currentResCode() != null && sess.currentResCode() != expectedCode)
+                val wrongRes = c.settings.shootingMode != "video" || c.settings.resolutionKey != targetRes
                 c.settings.shootingMode = "video"
                 c.settings.resolutionKey = targetRes
                 if (c.isRealHardware && sess != null && wrongRes) {
-                    needWaitFor4k = true
+                    needWaitForFormat = true
                     sess.setShootingMode("video")
                     sess.setVideoFormat(targetRes, syncedFps)
                 }
             }
             val ids = targets.map { it.id }
-            if (needWaitFor4k) {
+            if (needWaitForFormat) {
                 log(null, "SD-SYNC", "Kameralar ${sdResolution.uppercase()} ($targetRes) moduna aliniyor, senkron kayit basliyor...")
                 onStateChanged?.invoke()
                 main.postDelayed({ fireRecordSync(ids, true) }, 1050L)
@@ -1373,6 +1373,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         val resKey = maxSdResolutionKey()
         for (c in cameras) {
             manualResolutionOverride.remove(c.id)
+            formatEnforcedSlots.remove(c.id)
             if (!c.recording) {
                 c.settings.shootingMode = "video"
                 c.settings.resolutionKey = resKey
@@ -1529,10 +1530,29 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
             sb.append("<marker><name>${m.label}</name><comment>${m.note}</comment><in>$f</in><out>$f</out></marker>\n")
         }
         sb.append("</sequence>\n</xmeml>\n")
-        outFile.writeText(sb.toString())
+        var finalFile = outFile
+        try {
+            dir.mkdirs()
+            outFile.writeText(sb.toString())
+        } catch (e: Throwable) {
+            val fallbackDir = File(
+                context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir,
+                lastSessionName ?: "PocketQuadStudio"
+            ).apply { mkdirs() }
+            finalFile = File(fallbackDir, fileName)
+            try {
+                finalFile.writeText(sb.toString())
+                log(null, "REJI-XML", "Secili klasor yazilamadi (${e.message}), XML harici uygulama klasorune kaydedildi: ${finalFile.absolutePath}")
+            } catch (e2: Throwable) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("error", e2.message ?: "XML write failed")
+                }
+            }
+        }
         return JSONObject().apply {
             put("ok", true)
-            put("filePath", outFile.absolutePath)
+            put("filePath", finalFile.absolutePath)
             put("fileName", fileName)
         }
     }
@@ -1657,6 +1677,7 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
         desiredSdRecording = false
         manualResolutionOverride.clear()
         lastEnforce4kMs.clear()
+        formatEnforcedSlots.clear()
         for (c in cameras) {
             if (c.online) disconnectCamera(c.id)
         }

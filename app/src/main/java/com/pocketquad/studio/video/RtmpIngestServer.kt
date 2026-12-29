@@ -181,8 +181,7 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
 
     fun setRecordingsDir(path: String): File {
         val candidate = File(path.trim())
-        candidate.mkdirs()
-        if (candidate.exists() && candidate.isDirectory) {
+        if (isDirWritable(candidate)) {
             recordingsDir = candidate
         }
         return recordingsDir
@@ -228,14 +227,28 @@ class RtmpIngestManager(private val context: Context, private val basePort: Int 
     }
 
     companion object {
+        fun isDirWritable(dir: File?): Boolean {
+            if (dir == null) return false
+            return try {
+                dir.mkdirs()
+                if (!dir.exists() || !dir.isDirectory) return false
+                val probe = File(dir, ".pqs_write_test.xml")
+                probe.writeText("<ok/>")
+                probe.delete()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         fun defaultRecordingsRoot(context: Context): File {
             val publicMovies = try {
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "PocketQuadStudio").apply { mkdirs() }
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "PocketQuadStudio")
             } catch (_: Throwable) {
                 null
             }
-            if (publicMovies != null && publicMovies.exists() && publicMovies.canWrite()) {
-                return publicMovies
+            if (isDirWritable(publicMovies)) {
+                return publicMovies!!
             }
             return File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir, "PocketQuadStudio").apply { mkdirs() }
         }
