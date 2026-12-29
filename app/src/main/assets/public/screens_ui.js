@@ -849,10 +849,7 @@
               <button type="button" class="vec-btn green" data-reji-act="start">YAYINI BAŞLAT</button>
               <button type="button" class="vec-btn red" data-reji-act="stop">YAYINI DURDUR</button>
               <button type="button" class="vec-btn teal" data-reji-act="rec_live">KAYIT + YAYIN</button>
-              <button type="button" class="vec-btn ${activeCtx?.state?.autoReji?.enabled ? 'cyan active' : ''}" id="rejiAutoBtn" data-reji-act="auto_reji" title="Konuşma esnasındaki kısa duraklamaları takip ederek ortalama 10 sn aralıkla otomatik kamera değiştirir">
-                <span>OTOMATİK REJİ</span>
-                <small id="rejiAutoSub" style="display:block;font-size:0.78em;opacity:0.85;">${activeCtx?.state?.autoReji?.enabled ? 'AÇIK · HAZIR' : '~10sn · Duraklama'}</small>
-              </button>
+              <button type="button" class="vec-btn ${activeCtx?.state?.autoReji?.enabled ? 'cyan active' : ''}" id="rejiAutoBtn" data-reji-act="auto_reji" title="Konuşma esnasındaki kısa duraklamaları takip ederek ortalama 10 sn aralıkla otomatik kamera değiştirir">OTOMATİK REJİ</button>
             </div>
           </div>
 
@@ -1327,22 +1324,10 @@
     if (rejiSt) rejiSt.textContent = `● ${ui.reji.liveOn ? 'CANLI YAYINDA' : 'HAZIR'} • ${st.screenFormat === '9:16' ? '2.7K 9:16' : '1080p'} ${st.syncedFps}p`;
     const ar = st?.autoReji;
     const autoBtn = hostEl.querySelector('#rejiAutoBtn');
-    const autoSub = hostEl.querySelector('#rejiAutoSub');
     if (autoBtn) {
       const on = Boolean(ar?.enabled);
       autoBtn.classList.toggle('active', on);
       autoBtn.classList.toggle('cyan', on);
-      if (autoSub) {
-        if (!on) {
-          autoSub.textContent = `~${ar?.targetSec || 10}sn · Duraklama`;
-        } else if (ar.phase === 'waiting_cams') {
-          autoSub.textContent = 'En az 2 kam. bekleniyor';
-        } else if (ar.phase === 'armed_pause') {
-          autoSub.textContent = `${ar.holdElapsedSec}s · DURAKLAMA ARANIYOR`;
-        } else {
-          autoSub.textContent = `${ar.holdElapsedSec}s / ${ar.targetSec}s`;
-        }
-      }
     }
     hostEl.querySelectorAll('[data-reji-fps]').forEach((b) => b.classList.toggle('active', Number(b.dataset.rejiFps) === Number(st.syncedFps)));
     hostEl.querySelectorAll('[data-reji-abcd]').forEach((b) => {
@@ -1436,17 +1421,28 @@
       const camId = Number(ring.dataset.joyCam);
       const knob = ring.querySelector('[data-joy-knob]');
       const sendVel = (nx, ny) => activeCtx.sendWs({ type: 'ptz.velocity', cameraId: camId, pan: Number(nx.toFixed(2)), tilt: Number((-ny).toFixed(2)) });
+      const getAxisLocks = () => {
+        const lockSlot = camId === (activeCtx.state?.sliderSlotId || 4);
+        const isTakip = camId === 2;
+        return {
+          panLocked: (lockSlot && ui.rayPanLocked) || (isTakip && Boolean(activeCtx.state?.takipLock?.pan)),
+          tiltLocked: (lockSlot && ui.rayTiltLocked) || (isTakip && Boolean(activeCtx.state?.takipLock?.tilt)),
+        };
+      };
 
       ring.addEventListener('pointerdown', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        if (!getCam(camId)?.online) {
+          activeCtx.toast(`Kamera ${camId} çevrimdışı — önce K${camId} kamerasını bağlayın`);
+        }
         ring.setPointerCapture(ev.pointerId);
         joyDrag = { ring, knob, camId };
         const rect = ring.getBoundingClientRect();
         const r = rect.width * 0.34;
-        const lockSlot = camId === (activeCtx.state?.sliderSlotId || 4);
-        const dx = lockSlot && ui.rayPanLocked ? 0 : Math.max(-r, Math.min(r, ev.clientX - (rect.left + rect.width / 2)));
-        const dy = lockSlot && ui.rayTiltLocked ? 0 : Math.max(-r, Math.min(r, ev.clientY - (rect.top + rect.height / 2)));
+        const { panLocked, tiltLocked } = getAxisLocks();
+        const dx = panLocked ? 0 : Math.max(-r, Math.min(r, ev.clientX - (rect.left + rect.width / 2)));
+        const dy = tiltLocked ? 0 : Math.max(-r, Math.min(r, ev.clientY - (rect.top + rect.height / 2)));
         if (knob) knob.style.transform = `translate(${dx}px, ${dy}px)`;
         sendVel(dx / r, dy / r);
       });
@@ -1454,9 +1450,9 @@
         if (!joyDrag || joyDrag.ring !== ring) return;
         const rect = ring.getBoundingClientRect();
         const r = rect.width * 0.34;
-        const lockSlot = camId === (activeCtx.state?.sliderSlotId || 4);
-        const dx = lockSlot && ui.rayPanLocked ? 0 : Math.max(-r, Math.min(r, ev.clientX - (rect.left + rect.width / 2)));
-        const dy = lockSlot && ui.rayTiltLocked ? 0 : Math.max(-r, Math.min(r, ev.clientY - (rect.top + rect.height / 2)));
+        const { panLocked, tiltLocked } = getAxisLocks();
+        const dx = panLocked ? 0 : Math.max(-r, Math.min(r, ev.clientX - (rect.left + rect.width / 2)));
+        const dy = tiltLocked ? 0 : Math.max(-r, Math.min(r, ev.clientY - (rect.top + rect.height / 2)));
         if (knob) knob.style.transform = `translate(${dx}px, ${dy}px)`;
         sendVel(dx / r, dy / r);
       });
@@ -1758,10 +1754,15 @@
     // 5. TAKİP A-B-C-D Presets & Pan/Tilt Lock
     root.querySelectorAll('[data-takip-lock]').forEach((btn) => {
       btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
         ev.stopPropagation();
         const axis = btn.dataset.takipLock;
         const cur = activeCtx.state?.takipLock || {};
         const nextVal = !Boolean(cur[axis]);
+        if (activeCtx.state) {
+          activeCtx.state.takipLock = { ...cur, [axis]: nextVal };
+        }
+        btn.classList.toggle('active', nextVal);
         activeCtx.sendWs({ type: 'takip.lock', [axis]: nextVal });
         activeCtx.toast(`Takip ${axis === 'pan' ? 'Pan' : 'Tilt'} Kilidi: ${nextVal ? 'KİLİTLİ' : 'SERBEST'}`);
       });

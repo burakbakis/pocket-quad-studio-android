@@ -244,7 +244,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.4cqw;
-  z-index: 4;
+  z-index: 7;
   pointer-events: none;
 }
 
@@ -532,6 +532,11 @@
   touch-action: none;
   cursor: grab;
   pointer-events: auto;
+}
+
+.mon-stage.ratio-9-16 .joy-ring {
+  width: clamp(64px, 40cqw, 128px);
+  height: clamp(64px, 40cqw, 128px);
 }
 
 .joy-ring:active {

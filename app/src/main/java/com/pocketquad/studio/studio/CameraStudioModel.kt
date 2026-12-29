@@ -804,11 +804,15 @@ class CameraStudioModel(private val context: Context) : RtmpSlotListener {
 
         var simMoved = false
         for (c in targetCameras(explicitCamId)) {
+            val lockRay = (c.id == sliderSlotId)
+            val isTakip = (c.id == 2)
+            val effPan = if ((lockRay && motion.panLocked) || (isTakip && takipLockPan)) 0.0 else panNorm
+            val effTilt = if ((lockRay && motion.tiltLocked) || (isTakip && takipLockTilt)) 0.0 else tiltNorm
             if (c.isRealHardware) {
-                udpSessions[c.id]?.setJoystick(panNorm, tiltNorm)
+                udpSessions[c.id]?.setJoystick(effPan, effTilt)
             } else {
-                c.pan = wrap180(c.pan + panNorm * 2.5)
-                c.tilt = (c.tilt + tiltNorm * 1.8).coerceIn(-45.0, 45.0)
+                c.pan = wrap180(c.pan + effPan * 2.5)
+                c.tilt = (c.tilt + effTilt * 1.8).coerceIn(-45.0, 45.0)
                 simMoved = true
             }
         }
